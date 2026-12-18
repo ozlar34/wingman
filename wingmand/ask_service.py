@@ -17,6 +17,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx, numpy as np
+import cli_backend
 
 # ---------- profile + secrets ----------
 def keychain_get(name):
@@ -47,9 +48,10 @@ class Profile:
         self.store = os.path.expanduser(self.p["store"]); os.makedirs(self.store, exist_ok=True)
         m = self.p["models"]
         self.provider = m.get("provider", "anthropic")
-        self.key = read_var(m["key_file"], m["key_var"])
+        self.key = read_var(m["key_file"], m["key_var"]) if self.provider != "claude-cli" else None
         self.base = m.get("base_url", "https://api.anthropic.com/v1")
-        hdr = ({"x-api-key": self.key, "anthropic-version": "2023-06-01"} if self.provider == "anthropic" else {"Authorization": "Bearer " + self.key})
+        hdr = ({} if self.provider == "claude-cli" else {"x-api-key": self.key, "anthropic-version": "2023-06-01"} if self.provider == "anthropic" else {"Authorization": "Bearer " + self.key})
+        self.cli = cli_backend.Pool(self.store) if self.provider == "claude-cli" else None
         self.http = httpx.Client(timeout=120, headers=hdr, limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=300))
         self.embed_model, self.parse_model, self.answer_model = m["embed"], m["parse"], m["answer"]
         self.deep_model = m.get("deep", m["answer"])
@@ -631,7 +633,16 @@ def usage_summary(prof, since=None, until=None):
         usd = round(sum(t["in"] / 1e6 * prices[m]["in"] + t["out"] / 1e6 * prices[m]["out"] for m, t in tot.items()), 4)
     return {"by_model": tot, "usd": usd, "prices_set": bool(prices)}
 
+JSON_ONLY = "\nReply with ONE JSON object only. No prose, no code fences."
 def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900, kind="llm"):
+    if prof.provider == "claude-cli":
+        sysmsg = system + (JSON_ONLY if json_mode else "")
+        gen = cli_backend.stream(prof.cli, model, sysmsg, user, lambda u: log_usage(prof, model, kind, u))
+        if stream: return gen
+        txt = "".join(gen)
+        if json_mode:
+            m = re.search(r"\{.*\}", txt, re.S); txt = m.group(0) if m else "{}"
+        return txt
     if prof.provider == "anthropic":
         sysmsg = system + ("\nReply with ONE JSON object only. No prose, no code fences." if json_mode else "")
         body = {"model": model, "max_tokens": max_tokens, "system": [{"type": "text", "text": sysmsg, "cache_control": {"type": "ephemeral"}}],
@@ -660,7 +671,10 @@ def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900
     if json_mode: body["response_format"] = {"type": "json_object"}
     if not stream:
         r = prof.http.post(f"{prof.base}/chat/completions", json=body, timeout=60); r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
+        txt = r.json()["choices"][0]["message"]["content"]
+        if json_mode:   # some OpenAI-compatible servers (e.g. Hermes) ignore response_format
+            m = re.search(r"\{.*\}", txt, re.S); txt = m.group(0) if m else "{}"
+        return txt
     body["stream"] = True
     def gen():
         with prof.http.stream("POST", f"{prof.base}/chat/completions", json=body, timeout=60) as r:
@@ -674,12 +688,21 @@ def recency(d, today):
     try: return 0.03 * max(0, 1 - (today - date.fromisoformat(d)).days / 60)
     except Exception: return 0.0
 
+def parse_system(prof, today):
+    gl = prof.p.get("glossary") or {}
+    return PARSE.format(user=prof.user, today=today) + ("\nGLOSSARY (use it for search/expand):\n" + "\n".join(f"- {k}: {v}" for k, v in gl.items()) if gl else "")
+
+def cli_prewarm(prof):
+    """claude-cli only: start the parse and answer processes now, so the first question is not a cold start."""
+    if not prof.cli: return
+    prof.cli.warm(prof.parse_model, parse_system(prof, date.today()) + JSON_ONLY)
+    prof.cli.warm(prof.answer_model, ANSWER.format(user=prof.user) + DEPTH.get("brief", "").format(user=prof.user))
+
 def retrieve(ix, q):
     prof = ix.prof; today = date.today(); t0 = time.time()
     q = re.sub(r"\b(?!(?:FY|CW|KW|QBR|EOQ|EOY|ARR|NRR)\b)([A-Z]{2,6}) ?(\d{2,6})\b", r"\1-\2", q)   # ticket keys only (uppercase): RI2939 / RI 2939 -> RI-2939; "June 19" untouched
     pr = {}
-    gl = prof.p.get("glossary") or {}
-    sysp = PARSE.format(user=prof.user, today=today) + ("\nGLOSSARY (use it for search/expand):\n" + "\n".join(f"- {k}: {v}" for k, v in gl.items()) if gl else "")
+    sysp = parse_system(prof, today)
     # fast path: skip the parse call when the question has no dates, names, sources, "last/when/which" or ticket ids
     words_ = q.split()
     needs = bool(re.search(r"(?i)\b(today|yesterday|tomorrow|last|latest|recent|week|month|year|since|before|after|when|which|list|who|slack|jira|gitlab|meeting|call|q[1-4]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|monday|tuesday|wednesday|thursday|friday)\b", q)) \
@@ -946,6 +969,11 @@ BRIEF_SCHEMA = {"type": "object", "properties": {
 
 def llm_struct(prof, model, system, user, schema, name="result", max_tokens=12000):
     """Structured output via Anthropic tool use: always returns a dict that matches the schema."""
+    if prof.provider == "claude-cli":
+        out, u = cli_backend.structured(model, system, user, schema, prof.store); log_usage(prof, model, name, u); return out
+    if prof.provider != "anthropic":   # OpenAI-compatible: ask for JSON that matches the schema
+        txt = llm(prof, model, system + f"\nReply with ONE JSON object that matches this JSON schema:\n{json.dumps(schema)}", user, json_mode=True, kind=name)
+        return json.loads(txt or "{}")
     body = {"model": model, "max_tokens": max_tokens, "system": system + f"\nReply by calling the {name} tool exactly once.", "messages": [{"role": "user", "content": user}],
             "tools": [{"name": name, "description": "Return the result.", "input_schema": schema}], "tool_choice": {"type": "auto"}}
     r = prof.http.post(f"{prof.base}/messages", json=body, timeout=120); r.raise_for_status()
@@ -1416,7 +1444,7 @@ def pointer(ix, text, event_id=None):
 
 # ---------- server ----------
 def serve(prof, port, refresh_minutes):
-    ix = Index(prof); _ix_ref["ix"] = ix
+    ix = Index(prof); _ix_ref["ix"] = ix; cli_prewarm(prof)
     def health_loop():
         while True:
             try: connections(prof, refresh=True)
