@@ -53,7 +53,7 @@ class Profile:
         hdr = ({} if self.provider == "claude-cli" else {"x-api-key": self.key, "anthropic-version": "2023-06-01"} if self.provider == "anthropic" else {"Authorization": "Bearer " + self.key})
         self.cli = cli_backend.Pool(self.store) if self.provider == "claude-cli" else None
         self.http = httpx.Client(timeout=120, headers=hdr, limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=300))
-        self.embed_model, self.parse_model, self.answer_model = m["embed"], m["parse"], m["answer"]
+        self.embed_model, self.parse_model, self.answer_model = m["embed"], m.get("parse", m["answer"]), m["answer"]
         self.deep_model = m.get("deep", m["answer"])
         self.user = self.p.get("user_name", "the user")
         self.since = self.p.get("since", (date.today() - timedelta(days=60)).isoformat())
@@ -634,10 +634,10 @@ def usage_summary(prof, since=None, until=None):
     return {"by_model": tot, "usd": usd, "prices_set": bool(prices)}
 
 JSON_ONLY = "\nReply with ONE JSON object only. No prose, no code fences."
-def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900, kind="llm"):
+def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900, kind="llm", fast=True):
     if prof.provider == "claude-cli":
         sysmsg = system + (JSON_ONLY if json_mode else "")
-        gen = cli_backend.stream(prof.cli, model, sysmsg, user, lambda u: log_usage(prof, model, kind, u))
+        gen = cli_backend.stream(prof.cli, model, sysmsg, user, lambda u: log_usage(prof, model, kind, u), fast)
         if stream: return gen
         txt = "".join(gen)
         if json_mode:
@@ -801,7 +801,7 @@ def answer(ix, q, depth="brief", live=False):
     pctx = ctx_block(ix.prof, (cm or {}).get("id")) if cm else ""
     live_block = (f"LIVE MEETING, last minutes (Them = other participants):\n{tail}\n\nThe question was asked in this live meeting. Answer as {ix.prof.user} would say it, using the sources and the meeting context.\n\n" if tail else "")
     window = f'WINDOW USED: {pq.get("after")} to {pq.get("before")}\n' if pq.get("after") or pq.get("before") else ""
-    stream = llm(ix.prof, ix.prof.deep_model if depth == "deep" else ix.prof.answer_model, ANSWER.format(user=ix.prof.user) + DEPTH.get(depth, "").format(user=ix.prof.user), f'{pctx + chr(10) + chr(10) if pctx else ""}{live_block}INTENT: {pq.get("intent")}\n{window}{note}QUESTION: {q}\n\nSOURCES:\n{ctx}', stream=True)
+    stream = llm(ix.prof, ix.prof.deep_model if depth == "deep" else ix.prof.answer_model, ANSWER.format(user=ix.prof.user) + DEPTH.get(depth, "").format(user=ix.prof.user), f'{pctx + chr(10) + chr(10) if pctx else ""}{live_block}INTENT: {pq.get("intent")}\n{window}{note}QUESTION: {q}\n\nSOURCES:\n{ctx}', stream=True, fast=depth != "deep")
     sources = [{"n": n + 1, "source": x["source"], "title": x["title"], "date": x["date"], "url": x["url"]} for n, x in enumerate(srcs)]
     return stream, sources, pq, t_ret
 
@@ -1630,11 +1630,16 @@ def serve(prof, port, refresh_minutes):
             t0 = time.time(); stream, sources, pq, t_ret = answer(ix, q, depth, live)
             self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Cache-Control", "no-cache"); self.end_headers()
             self.wfile.write(("\x1d" + json.dumps({"sources": sources, "t_retrieve_s": round(t_ret, 2)}) + "\x1d").encode()); self.wfile.flush()   # sources first
-            first = None
-            for ch in stream:
+            first = None; chunks = iter(stream); err = None
+            while True:
+                try: ch = next(chunks)
+                except StopIteration: break
+                except Exception as e:          # usage limit, not logged in, network: tell the user, never an empty answer
+                    err = cli_backend.explain(e); ch = ("\n\n" if first is not None else "") + err
                 if first is None: first = time.time() - t0
                 self.wfile.write(ch.encode()); self.wfile.flush()
-            footer = {"sources": sources, "parse": pq, "t_retrieve_s": round(t_ret, 2), "t_first_word_s": round(first or 0, 2), "t_total_s": round(time.time() - t0, 2)}
+                if err: break
+            footer = {"sources": sources, "parse": pq, "t_retrieve_s": round(t_ret, 2), "t_first_word_s": round(first or 0, 2), "t_total_s": round(time.time() - t0, 2), **({"error": err} if err else {})}
             self.wfile.write(("\n\n" + "\x1e" + json.dumps(footer)).encode())
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 
