@@ -343,7 +343,7 @@ struct DemoBackdrop: View {
       m.question = text; m.depth = "say"; m.live = true; m.asked = true; live.nextQ = ""; live.nextReady = false
       set(.asked); surface(key: false)
       if let p = preparedMatch(text) { m.show(text, p.say, []); m.status = "prepared in the brief · instant"; afterAnswer() } else { m.ask() }
-    } else if s >= 0.5, live.phase == .listening {
+    } else if s >= 0.5, live.phase == .listening || live.phase == .folded {   // also when the last answer is folded
       live.doBank(9); live.ghostKind = "question"; event("question_shown"); withAnimation(live.spring()) { live.ghost = text; live.phase = .ghost }
       ghostTimer?.invalidate(); ghostTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { _ in MainActor.assumeIsolated { if self.live.phase == .ghost { self.set(.listening) } } }
     }
