@@ -8,13 +8,14 @@ import json, sys, urllib.request
 port, q = sys.argv[1], sys.argv[2]
 req = urllib.request.Request(f"http://127.0.0.1:{port}/ask", data=json.dumps({"q": q}).encode(), headers={"Content-Type": "application/json"})
 with urllib.request.urlopen(req, timeout=120) as r:
-    buf = b""
+    buf = b""; shown = 0
     while True:
         ch = r.read(64)
         if not ch: break
         buf += ch
-        if b"\x1e" not in buf and buf.count(b"\x1d") >= 2:
-            sys.stdout.write(ch.decode(errors="ignore").split("\x1d")[-1]); sys.stdout.flush()
+        if buf.count(b"\x1d") >= 2:      # print what is new of the answer: between the sources header and the footer
+            body = buf.split(b"\x1d", 2)[2].split(b"\x1e")[0].decode(errors="ignore")
+            sys.stdout.write(body[shown:]); sys.stdout.flush(); shown = len(body)
     text, _, footer = buf.decode(errors="ignore").partition("\x1e")
     if text.startswith("\x1d"): text = text.split("\x1d", 2)[-1]
     f = json.loads(footer or "{}")

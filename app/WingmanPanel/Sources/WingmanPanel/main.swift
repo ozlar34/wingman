@@ -113,7 +113,8 @@ struct DemoBackdrop: View {
     panel = p
     m.onDone = { [weak self] in self?.afterAnswer(); if let s = self { s.event("answer", ["first_word_s": s.m.lastFirstWord, "kind": s.m.asked ? "asked" : (s.m.live ? "live" : "typed")]) } }
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in guard let self else { return e }; return self.key(e) }   // nil = used here, not passed on
-    registerHotKey(); setupStatusItem()
+    if !Listener.blocked { registerHotKey() }   // a test copy must not take ⌥Space from the real app
+    setupStatusItem()
     Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in MainActor.assumeIsolated { self.refreshMeeting(); self.refreshBrief() } }; refreshMeeting(); refreshBrief()
     let args = CommandLine.arguments
     if args.contains("--listen") { toggleListen() }
@@ -123,6 +124,7 @@ struct DemoBackdrop: View {
     }
     if let i = args.firstIndex(of: "--demo-phase"), i + 1 < args.count { demo(args[i + 1]) }
     if args.contains("--demo-tour") { tour() }
+    if let i = args.firstIndex(of: "--demo-keys"), i + 1 < args.count { demoKeys(args[i + 1]) }
     if let i = args.firstIndex(of: "--demo-drop"), i + 1 < args.count {
       dropFiles([URL(fileURLWithPath: args[i + 1])])
       if let j = args.firstIndex(of: "--demo-note"), j + 1 < args.count {
@@ -141,7 +143,7 @@ struct DemoBackdrop: View {
     case kVK_Escape where live.showSettings: withAnimation(live.spring()) { live.showSettings = false }; rebuildListenMode(); hideIfIdle(); return nil
     case kVK_Escape where live.phase == .landed: set(.idle); hideIfIdle(); return nil
     case kVK_Escape where live.phase == .pre && !live.started.isEmpty: live.started = ""; set(.idle); hideIfIdle(); return nil
-    case kVK_Escape: if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; dismissedBrief = live.brief?.event_id; if live.phase == .pre { set(.idle); hideIfIdle() }; return nil }; close(); return nil
+    case kVK_Escape: if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; if live.phase == .pre { set(.idle); hideIfIdle() }; return nil }; close(); return nil
     case kVK_Return where live.showBrief: withAnimation(live.spring()) { live.showBrief = false }; if !listener.running { toggleListen() }; return nil
     case kVK_Tab where !live.nextQ.isEmpty && sheetOpen: askNext(); return nil
     case kVK_ANSI_1 where cmd && answerOpen: m.depth = "brief"; m.ask(); return nil
@@ -176,7 +178,8 @@ struct DemoBackdrop: View {
     case .pre where !live.started.isEmpty: live.started = ""; toggleListen()
     case .pre: withAnimation(live.spring()) { live.showBrief.toggle() }; surface(key: true)
     case .idle:
-      if live.brief != nil && !m.manual && briefIsCurrent { set(.pre); withAnimation(live.spring()) { live.showBrief = true }; surface(key: true); return }
+      if let b = live.brief, !dismissedBriefs.contains(b.event_id ?? ""), !m.manual, briefIsCurrent {   // closed with Esc: from then on the key opens Ask
+        set(.pre); withAnimation(live.spring()) { live.showBrief = true }; surface(key: true); return }
       if panel.isVisible && m.manual { close() } else { m.manual = true; m.asked = false; m.question = ""; m.answer = ""; m.sources = []; surface(key: true) }
     case .listening: m.manual = true; m.asked = false; m.question = ""; m.answer = ""; m.sources = []; set(.idle); surface(key: true)
     case .ghost: takeGhost()
@@ -271,7 +274,7 @@ struct DemoBackdrop: View {
     URLSession.shared.dataTask(with: u) { d, _, _ in
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
-        self.closeOverlays(); self.live.brief = b; self.dismissedBrief = nil; self.set(.pre)
+        self.closeOverlays(); self.live.brief = b; self.dismissedBriefs.remove(b.event_id ?? ""); self.set(.pre)
         withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: true)
       }
     }.resume()
@@ -298,7 +301,7 @@ struct DemoBackdrop: View {
   }
 
   // ----- brief -----
-  var dismissedBrief: String?
+  var dismissedBriefs: Set<String> = []   // closed with Esc
   var briefIsCurrent: Bool { guard let d = live.brief?.startDate else { return false }; let s = d.timeIntervalSinceNow; return s < 20 * 60 && s > -120 * 60 }
   func refreshBrief() {
     let ev = ProcessInfo.processInfo.environment["WINGMAN_DEMO_EVENT"].map { "?event=" + $0 } ?? ""
@@ -306,7 +309,7 @@ struct DemoBackdrop: View {
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
         self.live.brief = b
-        if (UserDefaults.standard.object(forKey: "showBriefPill") as? Bool ?? true) && self.live.phase == .idle && !self.m.manual && self.briefIsCurrent && b.event_id != self.dismissedBrief,
+        if (UserDefaults.standard.object(forKey: "showBriefPill") as? Bool ?? true) && self.live.phase == .idle && !self.m.manual && self.briefIsCurrent && !self.dismissedBriefs.contains(b.event_id ?? ""),
            let s = b.startDate?.timeIntervalSinceNow, s > 0 { self.set(.pre); self.surface(key: false) }   // the pill only, never steals focus
       }
     }.resume()
@@ -421,6 +424,7 @@ struct DemoBackdrop: View {
     live.micCanSwitch = Mic.builtIn() != nil; live.micHint = Mic.bluetoothName() ?? ""
   }
   @objc func toggleListen() {
+    if Listener.blocked { FileHandle.standardError.write("listening blocked (WINGMAN_NO_LISTEN)\n".data(using: .utf8)!); live.started = ""; set(.idle); hideIfIdle(); return }
     if listener.running {
       let file = (listener.outPath as NSString).lastPathComponent
       listener.stop(); live.micHint = ""; listenItem.title = "Start listening"; m.live = false
@@ -437,6 +441,24 @@ struct DemoBackdrop: View {
       set(.listening); surface(key: false)
       micHintDone = false; listener.onMic = { [weak self] in self?.checkMic() }
       Task { await listener.start() }
+    }
+  }
+  // dev: press keys through the real handlers, also on a locked screen. "hotkey,esc,hotkey,ask=When is the read-out?"
+  func demoKeys(_ list: String) {
+    guard Listener.blocked else { print("--demo-keys needs WINGMAN_NO_LISTEN=1"); fflush(stdout); return }
+    let codes = ["esc": kVK_Escape, "return": kVK_Return, "tab": kVK_Tab, "cmd+up": kVK_UpArrow, "cmd+3": kVK_ANSI_3]
+    for (n, k) in list.components(separatedBy: ",").enumerated() {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3 + 1.5 * Double(n)) {
+        if k == "hotkey" { self.hotkey() } else if k.hasPrefix("ask=") {
+          guard self.m.manual, self.live.phase == .idle, self.panel.isVisible else { print("key ask: REFUSED, the question field is not open"); fflush(stdout); return }
+          self.m.question = String(k.dropFirst(4)); self.m.asked = false; self.m.ask() }
+        else if let c = codes[k], let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: k.hasPrefix("cmd+") ? .command : [], timestamp: 0, windowNumber: self.panel.windowNumber, context: nil,
+                                                           characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(c)) { NSApp.postEvent(e, atStart: false) } else {   // through the key monitor, like a real key
+          print("key \(k): UNKNOWN"); fflush(stdout); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+          print("key \(k): \(self.live.showBrief ? "brief" : self.live.showToday ? "today" : self.live.showSettings ? "settings" : self.m.manual ? "ask" : "\(self.live.phase)")"); fflush(stdout)
+        }
+      }
     }
   }
   func demo(_ p: String) {   // dev: show a phase for screenshots
@@ -547,6 +569,7 @@ struct DemoBackdrop: View {
   @objc func menuQuit() { NSApp.terminate(nil) }
   @objc func menuToday() { openToday() }
   @objc func recordSpeakerSample() {
+    if Listener.blocked { return }
     guard MeetSpeakers.trusted(prompt: true) else { listenStatus.title = "Listen: allow Accessibility for Wingman first"; return }
     let dir = (ListenConfig.load().store as NSString).expandingTildeInPath + "/ax-samples"
     var files: [String] = []

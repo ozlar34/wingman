@@ -234,8 +234,10 @@ final class SystemTap {
   private var cfgObserver: NSObjectProtocol?
 
   var profile: ProfileRef?
+  // Test copies (WINGMAN_NO_LISTEN=1): no way to start listening opens the microphone or the system audio.
+  static let blocked = ProcessInfo.processInfo.environment["WINGMAN_NO_LISTEN"] == "1"
   func start() async {
-    guard !running else { return }
+    guard !Self.blocked, !running else { return }
     var cfg = ListenConfig.load()
     if let p = profile { cfg.store = p.store; cfg.vocabulary_file = p.vocabulary_file }
     let dir = (cfg.store as NSString).expandingTildeInPath + "/live"
@@ -257,6 +259,7 @@ final class SystemTap {
     running = true; set("listening"); onMic?()
   }
   func startMic() throws {
+    if Self.blocked { return }
     macMic?.stop(); macMic = nil; engine.stop(); engine = AVAudioEngine()
     if let o = cfgObserver { NotificationCenter.default.removeObserver(o); cfgObserver = nil }
     if useBuiltIn {   // only Wingman; the Mac's own setting stays
@@ -282,6 +285,7 @@ final class SystemTap {
   private var macMic: MacMicrophone?
   var useBuiltIn = false; var onMic: (() -> Void)?
   func useMacMicrophone() {
+    if Self.blocked { return }
     useBuiltIn = true
     do { try startMic(); set("listening · Mac microphone") } catch { useBuiltIn = false; restartMic() }
   }

@@ -1504,7 +1504,7 @@ def serve(prof, port, refresh_minutes):
                     done.add(ev["id"]); build_brief(ix, ev["id"])
             except Exception as e: ix.status["errors"]["brief"] = str(e)[:200]
             time.sleep(60)
-    if prof.p.get("calendar"): threading.Thread(target=brief_loop, daemon=True).start()
+    if prof.p.get("calendar") and prof.p.get("brief_auto", True): threading.Thread(target=brief_loop, daemon=True).start()
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def do_GET(self):
