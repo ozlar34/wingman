@@ -74,10 +74,12 @@ final class Segmenter {
   var clock = 0.0; var segStart = 0.0; let t0: Date; var lastArrival = Date()
   let queue: DispatchQueue
   var onStart: (() -> Void)?
+  var held: (text: String, raw: String)?   // others only: a finished-looking line, waiting one more chunk in case the person goes on
   init(speaker: String, tr: Transcriber, t0: Date, onLine: @escaping ([String: Any]) -> Void) {
     self.speaker = speaker; self.tr = tr; self.t0 = t0; self.onLine = onLine
     queue = DispatchQueue(label: "wingman.seg.\(speaker)")
-    cfg.minSilenceDuration = 0.45; cfg.minSpeechDuration = 0.25
+    // A question ("…?") is passed on after the short silence; everything else still waits as long as before (0.45 s).
+    cfg.minSilenceDuration = speaker == "others" ? 0.25 : 0.45; cfg.minSpeechDuration = 0.25
   }
   func feed(_ s: [Float]) {
     let arrived = Date()
@@ -92,10 +94,20 @@ final class Segmenter {
       clock += Double(c.count) / 16000
       guard let r = try? await vad.processStreamingChunk(c, state: state!, config: cfg, returnSeconds: true, timeResolution: 2) else { return }
       state = r.state
-      if inSpeech { seg += c } else { pre = Array((pre + c).suffix(4800)) }
+      if inSpeech || held != nil { seg += c }
+      if !inSpeech { pre = Array((pre + c).suffix(4800)) }
+      if let h = held {
+        held = nil
+        if r.event?.kind == .speechStart { inSpeech = true; return }   // same sentence goes on: keep the segment
+        seg = []; commit(h.text, h.raw); return
+      }
       if let ev = r.event {
         if ev.kind == .speechStart && !inSpeech { onStart?(); inSpeech = true; segStart = max(0, clock - 0.556); seg = pre }   // pre already ends with this chunk
-        else if ev.kind == .speechEnd && inSpeech { inSpeech = false; await emit() }
+        else if ev.kind == .speechEnd && inSpeech { inSpeech = false
+          if speaker != "others" { await emit() }
+          else if let t = await words(seg) {
+            if t.text.hasSuffix("?") { seg = []; commit(t.text, t.raw) } else { held = t }
+          } else { seg = [] } }
       }
       if inSpeech && Double(seg.count) / 16000 > 8 { await emit(); segStart = clock }
     }
@@ -103,7 +115,13 @@ final class Segmenter {
   }
   private func emit() async {
     let s = seg; seg = []
-    guard s.count > 4800, let (text, raw) = try? await tr.transcribe(s), !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+    if let t = await words(s) { commit(t.text, t.raw) }
+  }
+  private func words(_ s: [Float]) async -> (text: String, raw: String)? {
+    guard s.count > 4800, let (text, raw) = try? await tr.transcribe(s) else { return nil }
+    let t = text.trimmingCharacters(in: .whitespaces); return t.isEmpty ? nil : (t, raw)
+  }
+  private func commit(_ text: String, _ raw: String) {
     let lag = Date().timeIntervalSince(lastArrival)
     let wEnd = lastArrival, wStart = lastArrival.addingTimeInterval(-(clock - segStart))
     onLine(["speaker": speaker, "w_start": wStart.timeIntervalSince1970, "w_end": wEnd.timeIntervalSince1970, "start_s": (segStart * 100).rounded() / 100, "end_s": (clock * 100).rounded() / 100, "text": text, "raw": raw,

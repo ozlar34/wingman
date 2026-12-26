@@ -696,9 +696,12 @@ def cli_prewarm(prof):
     """claude-cli only: start the parse and answer processes now, so the first question is not a cold start."""
     if not prof.cli: return
     prof.cli.warm(prof.parse_model, parse_system(prof, date.today()) + JSON_ONLY)
-    prof.cli.warm(prof.answer_model, ANSWER.format(user=prof.user) + DEPTH.get("brief", "").format(user=prof.user))
+    for d in ("brief", "say"): prof.cli.warm(prof.answer_model, ANSWER.format(user=prof.user) + DEPTH[d].format(user=prof.user))
 
-def retrieve(ix, q):
+# Live questions: these words limit WHERE or WHEN to search, so only they are worth the extra parse call (0.8-0.9 s, measured 2026-12-25).
+# A name, a weekday or "when" alone does not need it: the search finds them as words.
+LIVE_PARSE = re.compile(r"(?i)\b(yesterday|last|latest|recent(ly)?|this (week|month|year)|since|before|after|ago|list|slack|jira|gitlab|github|email|e-mail|q[1-4])\b")
+def retrieve(ix, q, live=False):
     prof = ix.prof; today = date.today(); t0 = time.time()
     q = re.sub(r"\b(?!(?:FY|CW|KW|QBR|EOQ|EOY|ARR|NRR)\b)([A-Z]{2,6}) ?(\d{2,6})\b", r"\1-\2", q)   # ticket keys only (uppercase): RI2939 / RI 2939 -> RI-2939; "June 19" untouched
     pr = {}
@@ -707,6 +710,7 @@ def retrieve(ix, q):
     words_ = q.split()
     needs = bool(re.search(r"(?i)\b(today|yesterday|tomorrow|last|latest|recent|week|month|year|since|before|after|when|which|list|who|slack|jira|gitlab|meeting|call|q[1-4]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|monday|tuesday|wednesday|thursday|friday)\b", q)) \
             or bool(re.search(r"\b[A-Z]{2,6}-?\d{2,6}\b", q)) or any(w[:1].isupper() and i > 0 and w.lower() not in ("i",) for i, w in enumerate(words_))
+    if live: needs = bool(LIVE_PARSE.search(q))
     if needs:
         th = threading.Thread(target=lambda: pr.update(p=llm(prof, prof.parse_model, sysp, q, json_mode=True, kind="parse"))); th.start()
     else:
@@ -764,7 +768,7 @@ def retrieve(ix, q):
 
 DEPTH = {
   "brief": "",
-  "say": "\nFORMAT OVERRIDE: write 2-3 natural sentences {user} can say out loud in the meeting. No bullets. Put the source tags at the very end, e.g. [S1][S3].",
+  "say": "\nFORMAT OVERRIDE: line 1 = only the key fact, 8 words or fewer, no source tag, no markdown (e.g. \"Thursday 5 March, 14:00\"); if the sources do not answer it, line 1 says that (e.g. \"Not in my notes\"). Then an empty line, then 1-2 natural sentences {user} can say out loud in the meeting. No bullets. Put the source tags at the very end, e.g. [S1][S3].",
   "deep": "\nFORMAT OVERRIDE: 5-8 bullets. Include the key evidence (short quotes), dates, who decided what, and open questions. Cite [S#] on every bullet.",
 }
 _cache = {}
@@ -790,7 +794,7 @@ def answer(ix, q, depth="brief", live=False):
     if key in _cache and time.time() - _cache[key][4] < 600:
         pq, srcs, found, t_ret, _ = _cache[key]; t_ret = 0.0
     else:
-        pq, srcs, found, t_ret = retrieve(ix, q); _cache[key] = (pq, srcs, found, t_ret, time.time())
+        pq, srcs, found, t_ret = retrieve(ix, q, live); _cache[key] = (pq, srcs, found, t_ret, time.time())
         if len(_cache) > 50: _cache.pop(next(iter(_cache)))
     if depth == "deep" and len(srcs) < 14:
         pass

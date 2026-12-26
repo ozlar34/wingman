@@ -308,10 +308,12 @@ struct DemoBackdrop: View {
     }.resume()
   }
   func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 }) }
+  // A ready answer is only safe when it is really the same question: nearly all words equal, and no gaps like "[date]" in it.
   func preparedMatch(_ text: String) -> BriefQ? {
-    let w = words(text); guard !w.isEmpty else { return nil }
-    return (live.brief?.likely_questions ?? []).map { ($0, Double(words($0.q).intersection(w).count) / Double(max(1, min(w.count, words($0.q).count)))) }
-      .filter { $0.1 >= 0.5 }.max { $0.1 < $1.1 }?.0
+    let w = words(text).subtracting(words(userName)); guard !w.isEmpty else { return nil }
+    return (live.brief?.likely_questions ?? []).filter { !$0.say.contains("[") }
+      .map { q in let p = words(q.q).subtracting(words(userName)), n = p.intersection(w).count; return (q, n < 2 ? 0 : Double(n) / Double(max(w.count, p.count))) }
+      .filter { $0.1 >= 0.8 }.max { $0.1 < $1.1 }?.0
   }
   func sayPrepared(_ q: BriefQ) {
     withAnimation(live.spring()) { live.showBrief = false }
@@ -334,9 +336,10 @@ struct DemoBackdrop: View {
   func onMeetingLine(_ speaker: String, _ text: String) {
     guard speaker == "others" else { return }
     let s = askedScore(text)
+    if s < 0.8 { foldAnswer() }
     if s < 0.5 { checkPointer(text) }
     if s >= 0.8, Date().timeIntervalSince(lastTrigger) > 8 {   // a new strong question replaces the current one
-      lastTrigger = Date(); live.doBank(14); event("asked_trigger")
+      lastTrigger = Date(); answering = false; live.doBank(14); event("asked_trigger")
       m.question = text; m.depth = "say"; m.live = true; m.asked = true; live.nextQ = ""; live.nextReady = false
       set(.asked); surface(key: false)
       if let p = preparedMatch(text) { m.show(text, p.say, []); m.status = "prepared in the brief · instant"; afterAnswer() } else { m.ask() }
@@ -368,7 +371,13 @@ struct DemoBackdrop: View {
     if live.ghostKind == "topic" { ghostTimer?.invalidate(); m.depth = "say"; m.asked = false; m.manual = false; m.show(live.ghost, live.ghostDetail, []); m.status = "from your brief · instant"; set(.asked); surface(key: true); return }
     ghostTimer?.invalidate(); m.question = live.ghost; m.depth = "say"; m.live = true; m.asked = true; live.nextQ = ""; live.nextReady = false; set(.asked); surface(key: true); m.ask() }
   func onSpeechStart(_ speaker: String) {
-    guard speaker == "me", live.phase == .asked, m.asked, !m.answer.isEmpty, !m.manual else { return }
+    // The card stays open while I speak, so that I can read; it folds when the others go on (onMeetingLine).
+    if speaker == "me", live.phase == .asked, m.asked, !m.answer.isEmpty, !m.manual { answering = true }
+  }
+  var answering = false
+  func foldAnswer() {
+    guard answering, live.phase == .asked, m.asked, !m.manual else { return }
+    answering = false
     let firstLine = m.answer.replacingOccurrences(of: "• ", with: "").components(separatedBy: CharacterSet(charactersIn: ".\n")).first ?? ""
     live.folded = "“" + String(firstLine.prefix(64)) + "”"; set(.folded)
   }

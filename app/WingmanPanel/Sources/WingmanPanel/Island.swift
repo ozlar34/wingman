@@ -191,6 +191,16 @@ struct IslandView: View {
     }
   }
 
+  // "Say it" answers start with one short line, the fact itself: large, so that I can start to speak at once.
+  var fact: (head: String?, rest: String) {
+    let a = m.answer
+    if a.isEmpty { return (nil, m.busy ? "…" : "") }
+    guard m.depth == "say" else { return (nil, a) }
+    let p = a.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+    guard p[0].count <= 70, p.count == 2 || m.busy else { return (nil, a) }
+    return (p[0], p.count == 2 ? p[1].trimmingCharacters(in: .whitespacesAndNewlines) : "")
+  }
+
   var sheet: some View {
     HStack(alignment: .top, spacing: 12) {
       VStack(alignment: .leading, spacing: 7) {
@@ -210,7 +220,8 @@ struct IslandView: View {
       VStack(alignment: .leading, spacing: 0) {
         Text(m.question.isEmpty ? " " : "“\(m.question)”").font(.system(size: 12)).foregroundColor(C3).lineLimit(2).padding(.bottom, 8)
         ScrollView {
-          Text((try? AttributedString(markdown: m.answer.isEmpty ? (m.busy ? "…" : "") : m.answer, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(m.answer))
+          if let f = fact.head { Text(f).font(.system(size: 25, weight: .semibold)).foregroundColor(C1).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading).padding(.bottom, 8) }
+          Text((try? AttributedString(markdown: fact.rest, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(fact.rest))
             .font(.system(size: 15.5)).foregroundColor(C1).lineSpacing(3.5).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading)
         }
         if !live.nextQ.isEmpty {
