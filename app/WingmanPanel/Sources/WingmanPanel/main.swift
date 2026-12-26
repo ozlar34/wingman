@@ -107,7 +107,9 @@ struct DemoBackdrop: View {
     p.sharingType = ProcessInfo.processInfo.environment["WINGMAN_ALLOW_CAPTURE"] == "1" ? .readOnly : .none
     p.hidesOnDeactivate = false
     p.contentView = NSHostingView(rootView: IslandView(m: m, live: live, onNext: { [weak self] in self?.askNext() }, onFeedback: { [weak self] up in self?.feedback(up) },
-      onSay: { [weak self] q in self?.sayPrepared(q) }, onCopyText: { t in NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }, settings: settings, conns: conns, profileList: (ListenConfig.load().profiles ?? []).map { ($0.name, String($0.port)) }, ctx: ctx, onDropFiles: { [weak self] u in self?.dropFiles(u) }, onCloseContext: { [weak self] in self?.closeContext() }))
+      onSay: { [weak self] q in self?.sayPrepared(q) }, onCopyText: { t in NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }, settings: settings, conns: conns, profileList: (ListenConfig.load().profiles ?? []).map { ($0.name, String($0.port)) }, ctx: ctx, onDropFiles: { [weak self] u in self?.dropFiles(u) }, onCloseContext: { [weak self] in self?.closeContext() },
+      onMicSwitch: { [weak self] in self?.live.micHint = ""; self?.listener.useMacMicrophone() }, onMicKeep: { [weak self] in self?.live.micHint = ""; self?.micHintDone = true },
+      onMicNever: { [weak self] in self?.live.micHint = ""; UserDefaults.standard.set(true, forKey: "noMicHint") }))
     panel = p
     m.onDone = { [weak self] in self?.afterAnswer(); if let s = self { s.event("answer", ["first_word_s": s.m.lastFirstWord, "kind": s.m.asked ? "asked" : (s.m.live ? "live" : "typed")]) } }
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in self?.key(e) ?? e }
@@ -410,10 +412,16 @@ struct DemoBackdrop: View {
   }
 
   // ----- listening -----
+  // Bluetooth headset as microphone: advise once per meeting, never block.
+  var micHintDone = false
+  func checkMic() {
+    guard !micHintDone, !listener.useBuiltIn, !UserDefaults.standard.bool(forKey: "noMicHint") else { return }
+    live.micCanSwitch = Mic.builtIn() != nil; live.micHint = Mic.bluetoothName() ?? ""
+  }
   @objc func toggleListen() {
     if listener.running {
       let file = (listener.outPath as NSString).lastPathComponent
-      listener.stop(); listenItem.title = "Start listening"; m.live = false
+      listener.stop(); live.micHint = ""; listenItem.title = "Start listening"; m.live = false
       live.recap = nil; live.recapping = true; set(.landed); surface(key: true)
       var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/recap")!); req.httpMethod = "POST"; req.timeoutInterval = 120
       req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["file": file])
@@ -425,6 +433,7 @@ struct DemoBackdrop: View {
       listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.showBrief = false; shownPointers = []
       if let p = profiles.first(where: { $0.name == live.profile }) { listener.profile = p }
       set(.listening); surface(key: false)
+      micHintDone = false; listener.onMic = { [weak self] in self?.checkMic() }
       Task { await listener.start() }
     }
   }
@@ -432,6 +441,7 @@ struct DemoBackdrop: View {
     live.startedAt = Date()
     switch p {
     case "listening": set(.listening); surface(key: false)
+    case "michint": live.micHint = "AirPods"; live.micCanSwitch = true; set(.listening); surface(key: false)
     case "ghost": live.ghost = "what did we decide about the onboarding form?"; set(.ghost); surface(key: false)
     case "asked": m.question = "When is the holdout read-out planned?"; m.depth = "say"; m.asked = true; m.live = true; set(.asked); surface(key: false); m.ask()
     case "brief": refreshBrief(); DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.set(.pre); withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: false) }

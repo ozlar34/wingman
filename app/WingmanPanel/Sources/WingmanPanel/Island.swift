@@ -38,6 +38,7 @@ enum Phase: Equatable { case idle, pre, listening, ghost, asked, folded, landed 
   @Published var bank: Double = 0
   @Published var ghost = ""; @Published var ghostKind = "question"; var ghostDetail = ""
   @Published var folded = ""
+  @Published var micHint = ""; var micCanSwitch = false   // name of the Bluetooth microphone, empty = no hint
   @Published var startedAt: Date?
   @Published var cmdHeld = false
   @Published var nextQ = ""; @Published var nextReady = false
@@ -95,6 +96,7 @@ struct IslandView: View {
   var settings: SettingsModel = SettingsModel()
   var conns: ConnectionsModel = ConnectionsModel(); var profileList: [(String, String)] = []
   var ctx: ContextModel = ContextModel(); var onDropFiles: ([URL]) -> Void = { _ in }; var onCloseContext: () -> Void = {}
+  var onMicSwitch: () -> Void = {}; var onMicKeep: () -> Void = {}; var onMicNever: () -> Void = {}
   @FocusState var focused: Bool
   @State var vote: Int = 0
   var sheetOpen: Bool { live.phase == .asked || (live.phase == .idle && !m.question.isEmpty) || m.manual }
@@ -119,6 +121,8 @@ struct IslandView: View {
       else if sheetOpen { sheet.transition(live.reduceMotion ? .opacity : .asymmetric(
           insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -6)),
           removal: .scale(scale: 0.98, anchor: .top).combined(with: .opacity))) }
+      if !live.micHint.isEmpty && !sheetOpen && [.listening, .ghost, .folded].contains(live.phase) {
+        MicHintView(name: live.micHint, canSwitch: live.micCanSwitch, onSwitch: onMicSwitch, onKeep: onMicKeep, onNever: onMicNever).transition(.opacity) }
       if live.phase == .landed { summary.transition(.move(edge: .bottom).combined(with: .opacity)) }
       Spacer(minLength: 0)
     }
@@ -135,6 +139,7 @@ struct IslandView: View {
     }
     .animation(live.spring(0.42, 0.8), value: sheetOpen)
     .animation(live.spring(), value: live.phase)
+    .animation(live.spring(), value: live.micHint)
   }
 
   var pill: some View {

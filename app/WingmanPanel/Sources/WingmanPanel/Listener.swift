@@ -130,70 +130,84 @@ final class Segmenter {
 }
 
 final class SystemTap {
+  private typealias OnChange = @convention(block) (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void   // a real block: Core Audio removes it by its address
+  private static let system = AudioObjectID(kAudioObjectSystemObject)
+  private static func address(_ s: AudioObjectPropertySelector) -> AudioObjectPropertyAddress { .init(mSelector: s, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain) }
   var tapID = AudioObjectID(kAudioObjectUnknown); var aggID = AudioObjectID(kAudioObjectUnknown); var procID: AudioDeviceIOProcID?
-  var fmt: AVAudioFormat?
-  private let q = DispatchQueue(label: "wingman.tap")
-  private var watch: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
-  // The tap delivers samples at the rate of the clock device, not at the rate in the tap format. AirPods drop from 48 to
-  // 24 kHz when their microphone starts: with the old rate the speech runs at double speed and is misheard.
-  private func readRate() {
-    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    var rate = Float64(0); var z = UInt32(MemoryLayout<Float64>.size)
-    guard AudioObjectGetPropertyData(aggID, &a, 0, nil, &z, &rate) == noErr, rate > 0, let f = fmt, f.sampleRate != rate else { return }
-    var d = f.streamDescription.pointee; d.mSampleRate = rate; fmt = AVAudioFormat(streamDescription: &d)
-  }
-  private func onChange(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, _ queue: DispatchQueue, _ act: @escaping () -> Void) {
-    var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    let b: AudioObjectPropertyListenerBlock = { _, _ in act() }
-    if AudioObjectAddPropertyListenerBlock(id, &a, queue, b) == noErr { watch.append((id, a, b)) }
-  }
+  private let q = DispatchQueue(label: "wingman.tap"); private var fmt: AVAudioFormat?   // fmt is used on q only
+  private var onRate: OnChange?; private var onOutput: OnChange?; private var clockUID = ""; private var onBuffer: ((AVAudioPCMBuffer) -> Void)?
   func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
-    let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-    desc.uuid = UUID(); desc.muteBehavior = .unmuted; desc.isPrivate = true; desc.name = "Wingman"
-    var err = AudioHardwareCreateProcessTap(desc, &tapID)
-    guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "AudioHardwareCreateProcessTap \(err)"]) }
-    var addr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    var asbd = AudioStreamBasicDescription(); var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-    err = AudioObjectGetPropertyData(tapID, &addr, 0, nil, &sz, &asbd)
-    guard err == noErr, let f = AVAudioFormat(streamDescription: &asbd) else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "tap format \(err)"]) }
-    fmt = f
-    // the default output device is the clock for the aggregate; without it the tap runs at the wrong rate
-    var outID = AudioObjectID(kAudioObjectUnknown); var osz = UInt32(MemoryLayout<AudioObjectID>.size)
-    var oaddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &oaddr, 0, nil, &osz, &outID)
-    var outUID: CFString = "" as CFString; var usz = UInt32(MemoryLayout<CFString>.size)
-    var uaddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    _ = withUnsafeMutablePointer(to: &outUID) { AudioObjectGetPropertyData(outID, &uaddr, 0, nil, &usz, $0) }
-    let ouid = outUID as String
-    FileHandle.standardError.write("tap format: \(f) · clock device: \(ouid)\n".data(using: .utf8)!)
-    let agg: [String: Any] = [kAudioAggregateDeviceNameKey: "Wingman Tap", kAudioAggregateDeviceUIDKey: UUID().uuidString,
-                              kAudioAggregateDeviceMainSubDeviceKey: ouid,
-                              kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: ouid]],
-                              kAudioAggregateDeviceIsPrivateKey: true, kAudioAggregateDeviceIsStackedKey: false,
-                              kAudioAggregateDeviceTapAutoStartKey: true,
-                              kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: desc.uuid.uuidString]]]
-    err = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
-    guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "aggregate \(err)"]) }
-    q.sync { readRate() }
-    onChange(aggID, kAudioDevicePropertyNominalSampleRate, q) { [weak self] in self?.readRate() }
-    err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, q) { [weak self] _, inData, _, _, _ in
-      guard let self, let f = self.fmt, let b = AVAudioPCMBuffer(pcmFormat: f, bufferListNoCopy: inData, deallocator: nil) else { return }
-      onBuffer(b)
-    }
-    guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "ioproc \(err)"]) }
-    err = AudioDeviceStart(aggID, procID)
-    guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "start \(err)"]) }
+    stop(); self.onBuffer = onBuffer; try open()
     // another output device (AirPods connected or gone): the clock device changes, so build the tap again
-    onChange(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultSystemOutputDevice, .main) { [weak self] in
-      guard let self, self.procID != nil else { return }
-      self.stop()
-      do { try self.start(onBuffer: onBuffer) } catch { FileHandle.standardError.write("tap restart failed: \(error.localizedDescription)\n".data(using: .utf8)!) }
-    }
+    let b: OnChange = { [weak self] _, _ in self?.reopen() }
+    var a = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+    if AudioObjectAddPropertyListenerBlock(Self.system, &a, .main, b) == noErr { onOutput = b }
   }
   func stop() {
-    for (id, a, b) in watch { var a = a; AudioObjectRemovePropertyListenerBlock(id, &a, id == AudioObjectID(kAudioObjectSystemObject) ? .main : q, b) }
-    watch = []
+    if let b = onOutput { var a = Self.address(kAudioHardwarePropertyDefaultOutputDevice); AudioObjectRemovePropertyListenerBlock(Self.system, &a, .main, b); onOutput = nil }
+    onBuffer = nil; close()
+  }
+  // Right after a change the new device is often not ready: try again.
+  private func reopen(_ tries: Int = 5) {
+    guard onBuffer != nil, procID == nil || Self.outputUID() != clockUID else { return }
+    close()
+    do { try open() } catch {
+      FileHandle.standardError.write("tap restart failed: \(error.localizedDescription)\n".data(using: .utf8)!)
+      if tries > 1 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.reopen(tries - 1) } }
+    }
+  }
+  private static func outputUID() -> String {
+    var id = AudioObjectID(kAudioObjectUnknown); var z = UInt32(MemoryLayout<AudioObjectID>.size); var a = address(kAudioHardwarePropertyDefaultOutputDevice)
+    guard AudioObjectGetPropertyData(system, &a, 0, nil, &z, &id) == noErr, id != kAudioObjectUnknown else { return "" }
+    var uid: Unmanaged<CFString>?; z = UInt32(MemoryLayout<Unmanaged<CFString>?>.size); a = address(kAudioDevicePropertyDeviceUID)
+    return AudioObjectGetPropertyData(id, &a, 0, nil, &z, &uid) == noErr ? (uid?.takeRetainedValue() as String? ?? "") : ""
+  }
+  // The tap delivers samples at the rate of the clock device, not at the rate in the tap format. AirPods drop from 48 to
+  // 24 kHz when their microphone starts: with the old rate the speech runs at double speed and is misheard. Runs on q.
+  private func readRate(_ id: AudioObjectID) {
+    var a = Self.address(kAudioDevicePropertyNominalSampleRate); var rate = Float64(0); var z = UInt32(MemoryLayout<Float64>.size)
+    guard AudioObjectGetPropertyData(id, &a, 0, nil, &z, &rate) == noErr, rate > 0, let f = fmt, f.sampleRate != rate else { return }
+    var d = f.streamDescription.pointee; d.mSampleRate = rate
+    if let n = AVAudioFormat(streamDescription: &d) { fmt = n }
+  }
+  private func open() throws {
+    func check(_ err: OSStatus, _ what: String) throws { if err != noErr { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "\(what) \(err)"]) } }
+    do {
+      let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+      desc.uuid = UUID(); desc.muteBehavior = .unmuted; desc.isPrivate = true; desc.name = "Wingman"
+      try check(AudioHardwareCreateProcessTap(desc, &tapID), "AudioHardwareCreateProcessTap")
+      var a = Self.address(kAudioTapPropertyFormat); var asbd = AudioStreamBasicDescription(); var z = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+      try check(AudioObjectGetPropertyData(tapID, &a, 0, nil, &z, &asbd), "tap format")
+      guard let f = AVAudioFormat(streamDescription: &asbd) else { try check(-1, "tap format"); return }
+      // the default output device is the clock for the aggregate; without it the tap runs at the wrong rate
+      let ouid = Self.outputUID(); if ouid.isEmpty { try check(-1, "no output device") }
+      FileHandle.standardError.write("tap format: \(f) · clock device: \(ouid)\n".data(using: .utf8)!)
+      let agg: [String: Any] = [kAudioAggregateDeviceNameKey: "Wingman Tap", kAudioAggregateDeviceUIDKey: UUID().uuidString,
+                                kAudioAggregateDeviceMainSubDeviceKey: ouid,
+                                kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: ouid]],
+                                kAudioAggregateDeviceIsPrivateKey: true, kAudioAggregateDeviceIsStackedKey: false,
+                                kAudioAggregateDeviceTapAutoStartKey: true,
+                                kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: desc.uuid.uuidString]]]
+      try check(AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID), "aggregate")
+      let id = aggID, sink = onBuffer
+      let b: OnChange = { [weak self] _, _ in self?.readRate(id) }
+      a = Self.address(kAudioDevicePropertyNominalSampleRate)
+      if AudioObjectAddPropertyListenerBlock(id, &a, q, b) == noErr { onRate = b }
+      q.sync { fmt = f; readRate(id) }
+      try check(AudioDeviceCreateIOProcIDWithBlock(&procID, id, q) { [weak self] _, inData, _, _, _ in
+        // an output device with inputs (audio interface) adds its own buffers in front: the tap is the last one
+        guard let self, let f = self.fmt, let tap = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData)).last else { return }
+        var one = AudioBufferList(mNumberBuffers: 1, mBuffers: tap)
+        withUnsafePointer(to: &one) { p in if let b = AVAudioPCMBuffer(pcmFormat: f, bufferListNoCopy: p, deallocator: nil) { sink?(b) } }
+      }, "ioproc")
+      try check(AudioDeviceStart(id, procID), "start")
+      clockUID = ouid
+    } catch { close(); throw error }
+  }
+  private func close() {
+    if let b = onRate { var a = Self.address(kAudioDevicePropertyNominalSampleRate); AudioObjectRemovePropertyListenerBlock(aggID, &a, q, b); onRate = nil }
     if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
+    q.sync { fmt = nil }   // wait for a running callback
     if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
     if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
     procID = nil; aggID = AudioObjectID(kAudioObjectUnknown); tapID = AudioObjectID(kAudioObjectUnknown)
@@ -240,22 +254,40 @@ final class SystemTap {
     do { try tap.start { [weak self] b in guard let self else { return }; let s = self.sysConv.convert(b); self.others?.feed(s); let v = self.rms(s); DispatchQueue.main.async { self.level("others", v) } } }
     catch { set("system audio failed: \(error.localizedDescription)") }
     if MeetSpeakers.trusted(prompt: true) { meet.start() }   // speaker names from Google Meet (needs Accessibility permission)
-    running = true; set("listening")
+    running = true; set("listening"); onMic?()
   }
   func startMic() throws {
-    engine.stop(); engine = AVAudioEngine()
+    macMic?.stop(); macMic = nil; engine.stop(); engine = AVAudioEngine()
+    if let o = cfgObserver { NotificationCenter.default.removeObserver(o); cfgObserver = nil }
+    if useBuiltIn {   // only Wingman; the Mac's own setting stays
+      let mic = MacMicrophone(); try mic.start { [weak self] s in self?.heard(s) }; macMic = mic; return
+    }
     let input = engine.inputNode; let fmt = input.outputFormat(forBus: 0)
-    input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] b, _ in guard let self else { return }; let s = self.micConv.convert(b); self.me?.feed(s); let v = self.rms(s); DispatchQueue.main.async { self.level("me", v) } }
-    try engine.start()
-    if let o = cfgObserver { NotificationCenter.default.removeObserver(o) }
+    input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] b, _ in guard let self else { return }; self.heard(self.micConv.convert(b)) }
     // AirPods / laptop mic / headset switch -> rebuild the mic path
     cfgObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated { try? self?.startMic(); self?.set("mic switched") }
+      MainActor.assumeIsolated { self?.restartMic() }
     }
+    try engine.start()
+  }
+  private func heard(_ s: [Float]) { me?.feed(s); let v = rms(s); DispatchQueue.main.async { self.level("me", v) } }
+  // Right after a device change the new device is often not ready: try again instead of going on without a microphone.
+  private func restartMic(_ tries: Int = 5) {
+    guard running else { return }
+    do { try startMic(); set("mic switched"); onMic?() } catch {
+      guard tries > 1 else { set("mic failed: \(error.localizedDescription)"); return }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.restartMic(tries - 1) }
+    }
+  }
+  private var macMic: MacMicrophone?
+  var useBuiltIn = false; var onMic: (() -> Void)?
+  func useMacMicrophone() {
+    useBuiltIn = true
+    do { try startMic(); set("listening · Mac microphone") } catch { useBuiltIn = false; restartMic() }
   }
   func stop() {
     if let o = cfgObserver { NotificationCenter.default.removeObserver(o); cfgObserver = nil }   // else a device change turns the mic on again after Stop
-    engine.stop(); tap.stop(); meet.stop(); running = false; out?.closeFile(); out = nil; set("stopped · \(outPath)")
+    macMic?.stop(); macMic = nil; engine.stop(); tap.stop(); meet.stop(); running = false; out?.closeFile(); out = nil; set("stopped · \(outPath)")
   }
   private func set(_ s: String) { status = s; onStatus?(s) }
   private func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 }) }
@@ -264,8 +296,9 @@ final class SystemTap {
     if text.split(separator: " ").count < 3 && !text.contains("?") { return }      // drop fragments ("Peace.", "It's it")
     if (l["speaker"] as? String) == "others" { recentOthers.append((Date(), w)); recentOthers = recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
     else {   // hold my lines 3 s: if the meeting audio says the same, it was speaker echo -> drop
+      let file = outPath
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-        guard let self else { return }
+        guard let self, self.outPath == file else { return }   // not into the next meeting
         for (_, o) in self.recentOthers where !w.isEmpty && Double(w.intersection(o).count) / Double(w.count) > 0.6 { return }
         self.commit(l, text)
       }
