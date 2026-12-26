@@ -112,7 +112,7 @@ struct DemoBackdrop: View {
       onMicNever: { [weak self] in self?.live.micHint = ""; UserDefaults.standard.set(true, forKey: "noMicHint") }))
     panel = p
     m.onDone = { [weak self] in self?.afterAnswer(); if let s = self { s.event("answer", ["first_word_s": s.m.lastFirstWord, "kind": s.m.asked ? "asked" : (s.m.live ? "live" : "typed")]) } }
-    NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in self?.key(e) ?? e }
+    NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in guard let self else { return e }; return self.key(e) }   // nil = used here, not passed on
     registerHotKey(); setupStatusItem()
     Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in MainActor.assumeIsolated { self.refreshMeeting(); self.refreshBrief() } }; refreshMeeting(); refreshBrief()
     let args = CommandLine.arguments
@@ -144,16 +144,18 @@ struct DemoBackdrop: View {
     case kVK_Escape: if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; dismissedBrief = live.brief?.event_id; if live.phase == .pre { set(.idle); hideIfIdle() }; return nil }; close(); return nil
     case kVK_Return where live.showBrief: withAnimation(live.spring()) { live.showBrief = false }; if !listener.running { toggleListen() }; return nil
     case kVK_Tab where !live.nextQ.isEmpty && sheetOpen: askNext(); return nil
-    case kVK_ANSI_1 where cmd: m.depth = "brief"; m.ask(); return nil
-    case kVK_ANSI_2 where cmd: m.depth = "say"; m.ask(); return nil
-    case kVK_ANSI_3 where cmd, kVK_ANSI_D where cmd: m.depth = "deep"; m.ask(); return nil
+    case kVK_ANSI_1 where cmd && answerOpen: m.depth = "brief"; m.ask(); return nil
+    case kVK_ANSI_2 where cmd && answerOpen: m.depth = "say"; m.ask(); return nil
+    case kVK_ANSI_3 where cmd && answerOpen, kVK_ANSI_D where cmd && answerOpen: m.depth = "deep"; m.ask(); return nil
     case kVK_ANSI_C where cmd && sheetOpen && (NSApp.keyWindow?.firstResponder as? NSTextView)?.selectedRange().length ?? 0 == 0: m.copy(); return nil
-    case kVK_UpArrow where cmd: feedback(true); return nil
-    case kVK_DownArrow where cmd: feedback(false); return nil
+    case kVK_UpArrow where cmd && answerOpen && !m.answer.isEmpty: feedback(true); return nil
+    case kVK_DownArrow where cmd && answerOpen && !m.answer.isEmpty: feedback(false); return nil
     default: return e
     }
   }
   var sheetOpen: Bool { live.phase == .asked || m.manual }
+  // answer keys work only here; in Settings, Today and the file note the keys belong to the text field
+  var answerOpen: Bool { sheetOpen && !m.question.isEmpty && !live.showSettings && !live.showToday && !live.showContext && !live.showBrief }
   // ----- context: files dropped on the pill / brief -----
   func dropFiles(_ urls: [URL]) {
     ctx.files = urls; ctx.note = ""; ctx.result = nil; ctx.done = false; ctx.error = ""; ctx.editing = false
