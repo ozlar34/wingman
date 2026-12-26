@@ -230,7 +230,8 @@ final class SystemTap {
     }
   }
   func stop() {
-    engine.stop(); tap.stop(); meet.stop(); running = false; out?.closeFile(); set("stopped · \(outPath)")
+    if let o = cfgObserver { NotificationCenter.default.removeObserver(o); cfgObserver = nil }   // else a device change turns the mic on again after Stop
+    engine.stop(); tap.stop(); meet.stop(); running = false; out?.closeFile(); out = nil; set("stopped · \(outPath)")
   }
   private func set(_ s: String) { status = s; onStatus?(s) }
   private func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 }) }
@@ -249,6 +250,7 @@ final class SystemTap {
     commit(l, text)
   }
   private func commit(_ l0: [String: Any], _ text: String) {
+    guard running else { return }   // a line held for 3 s can arrive after Stop
     var l = l0
     if (l["speaker"] as? String) == "others", let a = l["w_start"] as? Double, let b = l["w_end"] as? Double {
       let who = meet.speaker(from: Date(timeIntervalSince1970: a), to: Date(timeIntervalSince1970: b)); if !who.isEmpty { l["name"] = who }
