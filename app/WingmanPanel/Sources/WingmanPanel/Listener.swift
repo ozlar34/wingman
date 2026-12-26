@@ -132,6 +132,21 @@ final class Segmenter {
 final class SystemTap {
   var tapID = AudioObjectID(kAudioObjectUnknown); var aggID = AudioObjectID(kAudioObjectUnknown); var procID: AudioDeviceIOProcID?
   var fmt: AVAudioFormat?
+  private let q = DispatchQueue(label: "wingman.tap")
+  private var watch: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+  // The tap delivers samples at the rate of the clock device, not at the rate in the tap format. AirPods drop from 48 to
+  // 24 kHz when their microphone starts: with the old rate the speech runs at double speed and is misheard.
+  private func readRate() {
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var rate = Float64(0); var z = UInt32(MemoryLayout<Float64>.size)
+    guard AudioObjectGetPropertyData(aggID, &a, 0, nil, &z, &rate) == noErr, rate > 0, let f = fmt, f.sampleRate != rate else { return }
+    var d = f.streamDescription.pointee; d.mSampleRate = rate; fmt = AVAudioFormat(streamDescription: &d)
+  }
+  private func onChange(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, _ queue: DispatchQueue, _ act: @escaping () -> Void) {
+    var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    let b: AudioObjectPropertyListenerBlock = { _, _ in act() }
+    if AudioObjectAddPropertyListenerBlock(id, &a, queue, b) == noErr { watch.append((id, a, b)) }
+  }
   func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
     let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
     desc.uuid = UUID(); desc.muteBehavior = .unmuted; desc.isPrivate = true; desc.name = "Wingman"
@@ -159,7 +174,8 @@ final class SystemTap {
                               kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: desc.uuid.uuidString]]]
     err = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
     guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "aggregate \(err)"]) }
-    let q = DispatchQueue(label: "wingman.tap")
+    q.sync { readRate() }
+    onChange(aggID, kAudioDevicePropertyNominalSampleRate, q) { [weak self] in self?.readRate() }
     err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, q) { [weak self] _, inData, _, _, _ in
       guard let self, let f = self.fmt, let b = AVAudioPCMBuffer(pcmFormat: f, bufferListNoCopy: inData, deallocator: nil) else { return }
       onBuffer(b)
@@ -167,8 +183,16 @@ final class SystemTap {
     guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "ioproc \(err)"]) }
     err = AudioDeviceStart(aggID, procID)
     guard err == noErr else { throw NSError(domain: "tap", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "start \(err)"]) }
+    // another output device (AirPods connected or gone): the clock device changes, so build the tap again
+    onChange(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultSystemOutputDevice, .main) { [weak self] in
+      guard let self, self.procID != nil else { return }
+      self.stop()
+      do { try self.start(onBuffer: onBuffer) } catch { FileHandle.standardError.write("tap restart failed: \(error.localizedDescription)\n".data(using: .utf8)!) }
+    }
   }
   func stop() {
+    for (id, a, b) in watch { var a = a; AudioObjectRemovePropertyListenerBlock(id, &a, id == AudioObjectID(kAudioObjectSystemObject) ? .main : q, b) }
+    watch = []
     if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
     if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
     if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
