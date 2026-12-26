@@ -41,4 +41,7 @@ set -m; (cd "$T/evidence" && bash -c 'sleep 60 & exit') & P=$!; set +m; sleep .5
 if (use_run "$T"; stop service) && ! kill -0 -- "-$P" 2>/dev/null; then echo "ok   left-over helper stopped"; else echo "FAIL left-over helper"; bad=1; fi
 set -m; (cd / && bash -c 'sleep 60 & exit') & P=$!; set +m; sleep .5; echo $P > "$T/service.pid"
 if ! (use_run "$T"; stop service) 2>/dev/null && kill -0 -- "-$P"; then echo "ok   foreign process not touched"; else echo "FAIL foreign process"; bad=1; fi; kill -- "-$P"
+# the real settings of Wingman: macOS ignores the throw-away home for UserDefaults.standard, so only the one line that picks the file may use it
+SRC="$RUNS/../../app/WingmanPanel/Sources/WingmanPanel"; [ -d "$SRC" ] || { echo "FAIL source folder not found"; bad=1; }
+if grep -rnE "UserDefaults\.standard|@AppStorage" "$SRC" | grep -vE "^[^:]*SpeechModel\.swift:[0-9]+:(//|let prefs)" ; then echo "FAIL a setting goes past 'prefs'"; bad=1; else echo "ok   settings only through 'prefs'"; fi
 rm -rf "$T"; exit $bad

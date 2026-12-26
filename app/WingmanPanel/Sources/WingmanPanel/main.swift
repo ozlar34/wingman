@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import FluidAudio
 import Carbon.HIToolbox
 
 struct Source: Identifiable, Decodable { let n: Int; let source: String; let title: String; let date: String; let url: String?; var id: String { "\(n)-\(title)" } }
@@ -87,7 +88,7 @@ struct DemoBackdrop: View {
   var meetingSize = 0; var lastTrigger = Date.distantPast; var lastQuestionAt = Date.distantPast; var ghostTimer: Timer?
 
   // ----- window -----
-  var screenChoice: String { get { UserDefaults.standard.string(forKey: "screen") ?? "mouse" } set { UserDefaults.standard.set(newValue, forKey: "screen") } }
+  var screenChoice: String { get { prefs.string(forKey: "screen") ?? "mouse" } set { prefs.set(newValue, forKey: "screen") } }
   func targetScreen() -> NSScreen {
     if screenChoice != "mouse", let s = NSScreen.screens.first(where: { $0.localizedName == screenChoice }) { return s }
     let p = NSEvent.mouseLocation
@@ -109,7 +110,7 @@ struct DemoBackdrop: View {
     p.contentView = NSHostingView(rootView: IslandView(m: m, live: live, onNext: { [weak self] in self?.askNext() }, onFeedback: { [weak self] up in self?.feedback(up) },
       onSay: { [weak self] q in self?.sayPrepared(q) }, onCopyText: { t in NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }, settings: settings, conns: conns, profileList: (ListenConfig.load().profiles ?? []).map { ($0.name, String($0.port)) }, ctx: ctx, onDropFiles: { [weak self] u in self?.dropFiles(u) }, onCloseContext: { [weak self] in self?.closeContext() },
       onMicSwitch: { [weak self] in self?.live.micHint = ""; self?.listener.useMacMicrophone() }, onMicKeep: { [weak self] in self?.live.micHint = ""; self?.micHintDone = true },
-      onMicNever: { [weak self] in self?.live.micHint = ""; UserDefaults.standard.set(true, forKey: "noMicHint") }))
+      onMicNever: { [weak self] in self?.live.micHint = ""; prefs.set(true, forKey: "noMicHint") }))
     panel = p
     m.onDone = { [weak self] in self?.afterAnswer(); if let s = self { s.event("answer", ["first_word_s": s.m.lastFirstWord, "kind": s.m.asked ? "asked" : (s.m.live ? "live" : "typed")]) } }
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in guard let self else { return e }; return self.key(e) }   // nil = used here, not passed on
@@ -121,6 +122,16 @@ struct DemoBackdrop: View {
     if let i = args.firstIndex(of: "--selftest-ask"), i + 1 < args.count {
       m.manual = true; surface(key: true); m.question = args[i + 1]; m.ask()
       DispatchQueue.main.asyncAfter(deadline: .now() + 12) { print("SELFTEST " + self.m.status + " · sources \(self.m.sources.count) · chars \(self.m.answer.count)"); fflush(stdout); NSApp.terminate(nil) }
+    }
+    if let i = args.firstIndex(of: "--selftest-asr"), i + 1 < args.count {   // dev: one sound file through the chosen speech model, no microphone
+      let f = URL(fileURLWithPath: args[i + 1])
+      Task {
+        do {
+          let s = try AudioConverter().resampleAudioFile(f), tr = listener.tr; try await tr.load(vocabFile: nil); let t0 = Date(); let (t, _) = try await tr.transcribe(s)
+          print("ASR \(await tr.model.rawValue) \(Int(Date().timeIntervalSince(t0) * 1000)) ms · \(await tr.note) · \(t)")
+        } catch { print("ASR failed: \(error)") }
+        fflush(stdout); NSApp.terminate(nil)
+      }
     }
     if let i = args.firstIndex(of: "--demo-phase"), i + 1 < args.count { demo(args[i + 1]) }
     if args.contains("--demo-tour") { tour() }
@@ -195,7 +206,7 @@ struct DemoBackdrop: View {
   // ----- profile router: the profile whose calendar has the current meeting wins; menu can pin one -----
   // WINGMAN_PORT pins one service (demo / dev): no profile routing, so nothing else can show up
   let profiles: [ProfileRef] = ProcessInfo.processInfo.environment["WINGMAN_PORT"] != nil ? [] : (ListenConfig.load().profiles ?? [])
-  var profileChoice: String { get { UserDefaults.standard.string(forKey: "profile") ?? "auto" } set { UserDefaults.standard.set(newValue, forKey: "profile") } }
+  var profileChoice: String { get { prefs.string(forKey: "profile") ?? "auto" } set { prefs.set(newValue, forKey: "profile") } }
   func activate(_ name: String) {
     guard let p = profiles.first(where: { $0.name == name }), !listener.running else { return }
     if live.profile != p.name { live.profile = p.name; m.port = String(p.port); listener.profile = p; settings.port = String(p.port); live.brief = nil; refreshBrief() }
@@ -219,7 +230,7 @@ struct DemoBackdrop: View {
   }
 
   // auto-listen: "ask" (default) shows a "Started · ⌥Space listen" pill; "always" starts on its own; "never" does nothing
-  var listenMode: String { UserDefaults.standard.string(forKey: "listenMode") ?? "ask" }
+  var listenMode: String { prefs.string(forKey: "listenMode") ?? "ask" }
   var promptedFor: Set<String> = []
   func refreshMeeting() {
     routeProfile { self.refreshMeetingActive() }
@@ -309,7 +320,7 @@ struct DemoBackdrop: View {
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
         self.live.brief = b
-        if (UserDefaults.standard.object(forKey: "showBriefPill") as? Bool ?? true) && self.live.phase == .idle && !self.m.manual && self.briefIsCurrent && !self.dismissedBriefs.contains(b.event_id ?? ""),
+        if (prefs.object(forKey: "showBriefPill") as? Bool ?? true) && self.live.phase == .idle && !self.m.manual && self.briefIsCurrent && !self.dismissedBriefs.contains(b.event_id ?? ""),
            let s = b.startDate?.timeIntervalSinceNow, s > 0 { self.set(.pre); self.surface(key: false) }   // the pill only, never steals focus
       }
     }.resume()
@@ -420,7 +431,7 @@ struct DemoBackdrop: View {
   // Bluetooth headset as microphone: advise once per meeting, never block.
   var micHintDone = false
   func checkMic() {
-    guard !micHintDone, !listener.useBuiltIn, !UserDefaults.standard.bool(forKey: "noMicHint") else { return }
+    guard !micHintDone, !listener.useBuiltIn, !prefs.bool(forKey: "noMicHint") else { return }
     live.micCanSwitch = Mic.builtIn() != nil; live.micHint = Mic.bluetoothName() ?? ""
   }
   @objc func toggleListen() {
@@ -470,6 +481,12 @@ struct DemoBackdrop: View {
     case "asked": m.question = "When is the holdout read-out planned?"; m.depth = "say"; m.asked = true; m.live = true; set(.asked); surface(key: false); m.ask()
     case "brief": refreshBrief(); DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.set(.pre); withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: false) }
     case "settings": menuSettings()
+    case "settings-general": settings.startTab = "general"; menuSettings()
+    case "settings-nano":      // chooses Nano and saves, as the buttons do; prints the note until the download ends
+      guard Listener.blocked else { print("settings-nano needs WINGMAN_NO_LISTEN=1"); fflush(stdout); return }
+      settings.startTab = "general"; menuSettings()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.settings.speech = "nano"; self.settings.save()
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { t in Task { @MainActor in let n = self.settings.speechNote; print("speech: \(n)"); fflush(stdout); if !n.hasPrefix("Downloading") { t.invalidate() } } } }
     case "today": openToday()
     case "tour": tour()
     case "landed":
@@ -527,7 +544,7 @@ struct DemoBackdrop: View {
       let it = NSMenuItem(title: t, action: #selector(pickListenMode(_:)), keyEquivalent: ""); it.target = self; it.representedObject = k
       it.state = k == listenMode ? .on : .off; listenModeMenu.addItem(it) }
   }
-  @objc func pickListenMode(_ s: NSMenuItem) { UserDefaults.standard.set(s.representedObject as? String, forKey: "listenMode"); rebuildListenMode() }
+  @objc func pickListenMode(_ s: NSMenuItem) { prefs.set(s.representedObject as? String, forKey: "listenMode"); rebuildListenMode() }
   func setupStatusItem() {
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     if let b = statusItem.button {

@@ -4,9 +4,12 @@ import AppKit
 @MainActor final class SettingsModel: ObservableObject {
   @Published var evening = "Off"; @Published var hours = 24; @Published var lead = 10; @Published var batch = "08:00"; @Published var minPeople = 2
   @Published var glossary: [(String, String)] = []
-  @Published var listenMode = UserDefaults.standard.string(forKey: "listenMode") ?? "ask"
-  @Published var showPill = UserDefaults.standard.object(forKey: "showBriefPill") as? Bool ?? true
+  @Published var listenMode = prefs.string(forKey: "listenMode") ?? "ask"
+  @Published var showPill = prefs.object(forKey: "showBriefPill") as? Bool ?? true
+  @Published var speech = SpeechModel.choice.rawValue
+  @Published var speechNote = ""
   @Published var saved = ""
+  var startTab = "connections"
   var port = ProcessInfo.processInfo.environment["WINGMAN_PORT"] ?? "8787"
   func load() {
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)/settings")!) { d, _, _ in
@@ -17,8 +20,14 @@ import AppKit
       }
     }.resume()
   }
+  func fetchNano() {
+    guard speech == "nano", !SpeechModel.nanoReady, speechNote.isEmpty || speechNote.hasPrefix("Download failed") else { return }
+    speechNote = "Downloading Nano (570 MB)… Parakeet listens until it is ready"
+    Task { do { try await SpeechModel.downloadNano(); speechNote = "Nano is ready for the next meeting" } catch { speechNote = "Download failed. Save again to retry" } }
+  }
   func save() {
-    UserDefaults.standard.set(listenMode, forKey: "listenMode"); UserDefaults.standard.set(showPill, forKey: "showBriefPill")
+    prefs.set(speech, forKey: "speechModel"); fetchNano()
+    prefs.set(listenMode, forKey: "listenMode"); prefs.set(showPill, forKey: "showBriefPill")
     var g: [String: String] = [:]; for (k, v) in glossary where !k.trimmingCharacters(in: .whitespaces).isEmpty { g[k] = v }
     let body: [String: Any] = ["brief_evening_batch": evening == "Off" ? "" : evening, "upcoming_hours": hours, "brief_lead_min": lead, "brief_morning_batch": batch == "Off" ? "" : batch, "brief_min_people": minPeople, "glossary": g]
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/settings")!); req.httpMethod = "POST"
@@ -69,6 +78,8 @@ struct SettingsView: View {
       row("Show the pill when a brief is ready") { Toggle("", isOn: $s.showPill).toggleStyle(.switch).labelsHidden().controlSize(.small).tint(LIVE) }
       header("When a meeting starts")
       row("Listening", "Ask = a pill you confirm with ⌥Space") { Seg(options: [("ask", "Ask me"), ("always", "Always"), ("never", "Never")], value: $s.listenMode) }
+      row("Speech model", !s.speechNote.isEmpty ? s.speechNote : s.speech == "nano" ? "Fewer mistakes. Does not use your word list" : "Fastest. Uses your word list") {
+        Seg(options: [("parakeet", "Parakeet"), ("nano", "Nano")], value: $s.speech) }
       }
       if tab == "glossary" {
       header("Glossary · your shorthand")
@@ -96,6 +107,6 @@ struct SettingsView: View {
     .padding(18).frame(width: 640, alignment: .leading)
     .background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET))
     .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.08)))
-    .onAppear { s.load() }
+    .onAppear { tab = s.startTab; s.load() }
   }
 }

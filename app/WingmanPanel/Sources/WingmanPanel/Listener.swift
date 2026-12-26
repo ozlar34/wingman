@@ -45,25 +45,36 @@ final class Converter16k {
 }
 
 actor Transcriber {
-  var asr: AsrManager?; var vad: VadManager?; var fixes: [VocabFile.Fix] = []
+  var asr: AsrManager?; var nano: NanoEngine?; var vad: VadManager?; var fixes: [VocabFile.Fix] = []
+  private(set) var note = ""     // why the chosen model is not in use
+  var model: SpeechModel { nano != nil ? .nano : .parakeet }
   func load(vocabFile: String?) async throws {
     if vad == nil { vad = try await VadManager(config: VadConfig(defaultThreshold: 0.6)) }
-    if asr == nil { let models = try await AsrModels.downloadAndLoad(version: .ultra); let a = AsrManager(config: .default); try await a.loadModels(models); asr = a }
-    guard let a = asr else { return }
-    fixes = []; await a.setCustomVocabulary([])
+    // Never wait for a download at the start of a meeting: without a ready Nano, Parakeet listens.
+    note = ""
+    if SpeechModel.choice != .nano { nano = nil }
+    else if nano == nil {
+      if !SpeechModel.nanoReady { note = "Nano is not downloaded yet, using Parakeet" }
+      else { do { nano = try await NanoEngine() } catch { note = "Nano did not start, using Parakeet" } }
+    }
+    if nano == nil && asr == nil { let models = try await AsrModels.downloadAndLoad(version: .ultra); let a = AsrManager(config: .default); try await a.loadModels(models); asr = a }
+    fixes = []; await asr?.setCustomVocabulary([])
     if let vf = vocabFile, let d = FileManager.default.contents(atPath: (vf as NSString).expandingTildeInPath),
        let v = try? JSONDecoder().decode(VocabFile.self, from: d) {
-      fixes = v.fixes; await a.setCustomVocabulary(v.vocab.map { CustomVocabularyTerm(text: $0) })
+      fixes = v.fixes; await asr?.setCustomVocabulary(v.vocab.map { CustomVocabularyTerm(text: $0) })
     }
   }
   func vadManager() -> VadManager? { vad }
   func transcribe(_ s: [Float]) async throws -> (String, String) {
-    guard let asr else { return ("", "") }
-    var ds = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
-    let r = try await asr.transcribe(s, decoderState: &ds)
-    var t = r.text
+    let raw: String
+    if let nano { raw = try await nano.text(s) }
+    else if let asr {
+      var ds = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+      raw = try await asr.transcribe(s, decoderState: &ds).text
+    } else { return ("", "") }
+    var t = raw
     for f in fixes { t = t.replacingOccurrences(of: "\\b(?:" + f.from + ")\\b", with: f.to, options: [.regularExpression, .caseInsensitive]) }
-    return (t, r.text)
+    return (t, raw)
   }
 }
 
@@ -233,6 +244,7 @@ final class SystemTap {
   }
   private var cfgObserver: NSObjectProtocol?
 
+  private var asrName = ""     // saved with each line, so a meeting shows which model heard it
   var profile: ProfileRef?
   // Test copies (WINGMAN_NO_LISTEN=1): no way to start listening opens the microphone or the system audio.
   static let blocked = ProcessInfo.processInfo.environment["WINGMAN_NO_LISTEN"] == "1"
@@ -256,7 +268,8 @@ final class SystemTap {
     do { try tap.start { [weak self] b in guard let self else { return }; let s = self.sysConv.convert(b); self.others?.feed(s); let v = self.rms(s); DispatchQueue.main.async { self.level("others", v) } } }
     catch { set("system audio failed: \(error.localizedDescription)") }
     if MeetSpeakers.trusted(prompt: true) { meet.start() }   // speaker names from Google Meet (needs Accessibility permission)
-    running = true; set("listening"); onMic?()
+    let used = await tr.model, note = await tr.note; asrName = used.rawValue
+    running = true; set("listening · " + (note.isEmpty ? used.label : note)); onMic?()
   }
   func startMic() throws {
     if Self.blocked { return }
@@ -316,7 +329,7 @@ final class SystemTap {
     if (l["speaker"] as? String) == "others", let a = l["w_start"] as? Double, let b = l["w_end"] as? Double {
       let who = meet.speaker(from: Date(timeIntervalSince1970: a), to: Date(timeIntervalSince1970: b)); if !who.isEmpty { l["name"] = who }
     }
-    l.removeValue(forKey: "w_start"); l.removeValue(forKey: "w_end")
+    l.removeValue(forKey: "w_start"); l.removeValue(forKey: "w_end"); l["asr"] = asrName
     onLine?(l["speaker"] as? String ?? "", text)
     if let d = try? JSONSerialization.data(withJSONObject: l, options: [.sortedKeys]) { out?.write(d + "\n".data(using: .utf8)!) }
     set("listening · last: \(l["speaker"] ?? "") \(String(text.prefix(40)))")
