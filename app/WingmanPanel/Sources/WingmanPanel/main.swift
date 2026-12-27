@@ -179,7 +179,7 @@ struct DemoBackdrop: View {
     case "connections": closeOverlays(); settings.startTab = "connections"; menuSettings()
     case "hotkey": hotkey()
     case "esc": escape()
-    case "recap": makeRecap(lastRecap)
+    case "recap": makeRecap(lastRecap, port: lastPort)
     default: break
     }
   }
@@ -188,15 +188,17 @@ struct DemoBackdrop: View {
     else if live.showToday { TodayModel.shared.making = []; withAnimation(live.spring()) { live.showToday = false }; settle() }
     else if live.showSettings { withAnimation(live.spring()) { live.showSettings = false }; rebuildListenMode(); settle() }
     else if live.phase == .landed { set(.idle); settle() }
-    else if live.phase == .pre && !live.started.isEmpty { live.started = ""; set(.idle); settle() }
+    else if live.phase == .pre && !live.started.isEmpty { dismissedBriefs.insert(startedId); live.started = ""; set(.idle); settle() }
     else if live.phase == .pre { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; set(.idle); settle() }
     else if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; settle() }
     else { close() }
   }
   /// After a view is closed: back to the listening pill, or away.
-  func settle() { if listener.active { set(.listening) } else if live.phase == .idle && !m.manual { hideIfIdle() } }
+  /// The brief of another profile is closed: go back to the profile from before.
+  func leaveOpened() { guard let o = opened, !listener.active, !live.showBrief else { return }; opened = nil; activate(o.before) }
+  func settle() { leaveOpened(); if listener.active { set(.listening) } else if live.phase == .idle && !m.manual { hideIfIdle() } }
   /// A pill for a meeting that is long under way is only in the way. It cannot get Esc, because it is not the active window.
-  var startedAt = Date.distantPast
+  var startedAt = Date.distantPast, startedId = ""
   func dropOldPill() {
     guard live.phase == .pre, !live.showBrief, !live.showToday, !live.showSettings, !live.showContext else { return }
     let old = !live.started.isEmpty ? -startedAt.timeIntervalSinceNow > 5 * 60 : (live.brief?.startDate?.timeIntervalSinceNow ?? 0) < -5 * 60
@@ -214,7 +216,7 @@ struct DemoBackdrop: View {
   }
   func closeContext() { withAnimation(live.spring()) { live.showContext = false }; refreshBrief(); settle() }
   func close() {
-    m.manual = false
+    m.manual = false; leaveOpened()
     if listener.active { set(.listening) } else { set(.idle); m.question = ""; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.hideIfIdle() } }
   }
   func set(_ p: Phase) { withAnimation(live.spring()) { live.phase = p } }
@@ -287,7 +289,7 @@ struct DemoBackdrop: View {
         self.promptedFor.insert(id)
         if self.listenMode == "always" { self.toggleListen(); return }
         if self.live.phase == .idle || self.live.phase == .pre {
-          self.live.started = title; self.startedAt = Date(); withAnimation(self.live.spring()) { self.live.showBrief = false }; self.set(.pre); self.live.doBank(9); self.surface(key: false)
+          self.live.started = title; self.startedId = id; self.startedAt = Date(); withAnimation(self.live.spring()) { self.live.showBrief = false }; self.set(.pre); self.live.doBank(9); self.surface(key: false)
         }
       }
     }.resume()
@@ -322,13 +324,13 @@ struct DemoBackdrop: View {
     t.finished = []; t.making = []; closeOverlays(); if live.phase == .landed || live.phase == .pre { set(.idle) }
     withAnimation(live.spring()) { live.showToday = true }; surface(key: true); t.load()
   }
-  var opened: (id: String, profile: String, at: Date)?       // the brief that was opened in Today
+  var opened: (id: String, profile: String, at: Date, before: String)?       // the brief that was opened in Today
   func openBrief(_ event: String, _ port: String) {
     guard event.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil, let u = URL(string: "http://127.0.0.1:\(port)/brief?event=\(event)") else { return }
     URLSession.shared.dataTask(with: u) { d, _, _ in
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
-        if !self.listener.active, let p = self.profiles.first(where: { String($0.port) == port }) { self.activate(p.name); self.opened = (b.event_id ?? "", p.name, Date()) }       // Start from this brief records into its profile
+        if !self.listener.active, let p = self.profiles.first(where: { String($0.port) == port }) { let before = self.opened?.before ?? self.live.profile; self.activate(p.name); self.opened = (b.event_id ?? "", p.name, Date(), before) }       // Start from this brief records into its profile
         self.closeOverlays(); self.live.brief = b; self.dismissedBriefs.remove(b.event_id ?? ""); if !self.listener.active { self.live.started = ""; self.set(.pre) }
         withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: true)
       }
@@ -500,10 +502,11 @@ struct DemoBackdrop: View {
     live.nextQ = ""; live.nextReady = false
     guard ready else { m.question = q; m.ask(); return }
     // only when nothing changed in the sources since then: else ask again
+    let before = m.question
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/health")!); req.timeoutInterval = 2
     URLSession.shared.dataTask(with: req) { d, _, _ in
       let now = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["gen"] as? Int
-      DispatchQueue.main.async { guard talk == self.talkNo else { return }
+      DispatchQueue.main.async { guard talk == self.talkNo, self.m.question == before else { return }      // a newer question is there
         if let now, now == gen { self.m.show(q, a, s); self.m.question = q; self.afterAnswer() } else { self.m.question = q; self.m.ask() } }
     }.resume()
   }
@@ -530,8 +533,8 @@ struct DemoBackdrop: View {
       live.micHint = ""; listenItem.title = "Start listening"; m.live = false; closeOverlays(); ghostTimer?.invalidate(); live.listening = false
       guard recorded else { listener.stop(); set(.idle); hideIfIdle(); return }      // stopped while the speech model was loading
       live.recap = nil; live.recapError = ""; live.recapping = true; set(.landed); surface(key: true)
-      recapNo += 1; let n = recapNo
-      listener.stop { [weak self] file in guard let self else { return }; self.makeRecap(file, show: n == self.recapNo) }     // the recap waits for the last words
+      recapNo += 1; let n = recapNo, port = m.port      // the profile of this recording, also when another one is active at the end
+      listener.stop { [weak self] file in guard let self else { return }; self.makeRecap(file, port: port, show: n == self.recapNo) }     // the recap waits for the last words
     } else {
       live.nextQ = ""; live.nextReady = false; live.nextAnswer = ""; live.nextSources = []; talkNo += 1
       closeOverlays(); listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.started = ""; shownPointers = []; live.listening = true
@@ -542,11 +545,11 @@ struct DemoBackdrop: View {
       Task { await listener.start(); if !listener.active { listenItem.title = "Start listening"; live.listening = false; m.live = false } }     // did not start: the pill says why
     }
   }
-  var lastRecap = "", recapNo = 0
+  var lastRecap = "", lastPort = "", recapNo = 0
   /// `show` false: a meeting that ended before the last one. Its recap is made too, and is in Today.
-  func makeRecap(_ file: String, show: Bool = true) {
-    if show { lastRecap = file; live.recapping = true; live.recapError = "" }
-    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/recap")!); req.httpMethod = "POST"; req.timeoutInterval = 300
+  func makeRecap(_ file: String, port: String, show: Bool = true) {
+    if show { lastRecap = file; lastPort = port; live.recapping = true; live.recapError = "" }
+    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/recap")!); req.httpMethod = "POST"; req.timeoutInterval = 300
     req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["file": file])
     URLSession.shared.dataTask(with: req) { d, _, _ in
       let r = d.flatMap { try? JSONDecoder().decode(Recap.self, from: $0) }
@@ -559,7 +562,7 @@ struct DemoBackdrop: View {
     guard Listener.blocked else { print("--demo-keys needs WINGMAN_NO_LISTEN=1"); fflush(stdout); return }
     let codes = ["esc": kVK_Escape, "return": kVK_Return, "tab": kVK_Tab, "cmd+up": kVK_UpArrow, "cmd+3": kVK_ANSI_3, "cmd+comma": kVK_ANSI_Comma, "cmd+l": kVK_ANSI_L, "cmd+t": kVK_ANSI_T]
     for (n, k) in list.components(separatedBy: ",").enumerated() {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 3 + 1.5 * Double(n)) {
+      Timer.scheduledTimer(withTimeInterval: 3 + 1.5 * Double(n), repeats: false) { _ in MainActor.assumeIsolated {      // a Timer is exact; asyncAfter may be 10% late, and then two keys come together
         if k == "hotkey" { self.hotkey() } else if k.hasPrefix("ask=") {
           guard self.m.manual, self.live.phase == .idle, self.panel.isVisible else { print("key ask: REFUSED, the question field is not open"); fflush(stdout); return }
           self.m.question = String(k.dropFirst(4)); self.m.asked = false; self.m.ask() }
@@ -569,7 +572,7 @@ struct DemoBackdrop: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
           print("key \(k): \(self.live.showBrief ? "brief" : self.live.showToday ? "today" : self.live.showSettings ? "settings" : self.m.manual ? "ask" : "\(self.live.phase)")"); fflush(stdout)
         }
-      }
+      } }
     }
   }
   func demo(_ p: String) {   // dev: show a phase for screenshots

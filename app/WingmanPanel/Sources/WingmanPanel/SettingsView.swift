@@ -36,9 +36,10 @@ import AppKit
     speechNote = "Downloading Nano (570 MB)… Parakeet listens until it is ready"
     Task { do { try await SpeechModel.downloadNano(); speechNote = "Nano is ready for the next meeting" } catch { speechNote = "Download failed. Save again to retry" } }
   }
+  /// The choices of the app itself: saved also when the service does not reply.
+  func saveOwn() { prefs.set(speech, forKey: "speechModel"); fetchNano(); prefs.set(listenMode, forKey: "listenMode"); prefs.set(showPill, forKey: "showBriefPill") }
   func save() {
-    prefs.set(speech, forKey: "speechModel"); fetchNano()
-    prefs.set(listenMode, forKey: "listenMode"); prefs.set(showPill, forKey: "showBriefPill")
+    saveOwn(); guard loaded else { saved = "service not reachable"; return }
     var g: [String: String] = [:]; for (k, v) in glossary where !k.trimmingCharacters(in: .whitespaces).isEmpty { g[k] = v }
     let body: [String: Any] = ["brief_evening_batch": evening == "Off" ? "" : evening, "upcoming_hours": hours, "brief_lead_min": lead, "brief_morning_batch": batch == "Off" ? "" : batch, "brief_min_people": minPeople, "glossary": g]
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/settings")!); req.httpMethod = "POST"
@@ -100,7 +101,7 @@ struct SettingsView: View {
         Seg(options: [("1", "1"), ("2", "2"), ("3", "3 people")], value: Binding(get: { String(s.minPeople) }, set: { s.minPeople = Int($0) ?? 2 })) }
       row("Show the pill when a brief is ready") { Toggle("", isOn: $s.showPill).toggleStyle(.switch).labelsHidden().controlSize(.small).tint(LIVE) }
       } }.frame(maxHeight: 556)
-      .onChange(of: s.choices) { _ in if s.loaded { s.save() } }
+      .onChange(of: s.choices) { _ in if s.loaded { s.save() } else { s.saveOwn() } }
       }
       if tab == "glossary" {
       header("Glossary · your shorthand")

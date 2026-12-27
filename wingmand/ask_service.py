@@ -175,11 +175,11 @@ def src_jira(prof, cfg, since):
         if tok: body["nextPageToken"] = tok
         j = httpx.post(f'https://{cfg["site"]}/rest/api/3/search/jql', headers=h, json=body, timeout=60); j = web_json("Jira", j)
         for it in j.get("issues", []):
-            f = it["fields"]; com = (f.get("comment") or {}).get("comments", [])[-4:]
+            f = it["fields"]; com = (f.get("comment") or {}).get("comments", []); more = max((f.get("comment") or {}).get("total") or 0, len(com)) - 8; com = com[-8:]
             txt = f'{it["key"]} {f["summary"]} [status: {f["status"]["name"]}; assignee: {(f.get("assignee") or {}).get("displayName")}]\n{adf(f.get("description"))[:1200]}\n' + \
-                  "\n".join(f'{c["author"]["displayName"]} ({c["updated"][:10]}): {adf(c["body"])[:400]}' for c in com)
+                  "\n".join(f'{c["author"]["displayName"]} ({c["updated"][:10]}): {adf(c["body"])[:400]}' for c in com[::-1]) + (f"\n[{more} older comments are not here]" if more > 0 else "")
             out.append(dict(id=f'jira:{it["key"]}', source="jira", date=f["updated"][:10], title=f'Jira {it["key"]}', head=f'Jira {it["key"]} ({f["updated"][:10]})',
-                            text=txt[:2500], group=it["key"], people="", n_people=0, url=f'https://{cfg["site"]}/browse/{it["key"]}'))
+                            text=txt[:5000], group=it["key"], people="", n_people=0, url=f'https://{cfg["site"]}/browse/{it["key"]}'))
         tok = j.get("nextPageToken")
         if not tok or j.get("isLast"): return out
 
@@ -304,7 +304,7 @@ def src_gmail(prof, cfg, since):
             if n > int(cfg.get("max_threads", 300)): break
             th = gmail_get(f"https://gmail.googleapis.com/gmail/v1/users/me/threads/{t['id']}", H, {"format": "full"})
             msgs = th.get("messages", []); parts = []; subj = ""; d = ""; ppl = set()
-            for m in msgs[-6:]:
+            for m in msgs[-12:]:
                 hd = {h["name"].lower(): h["value"] for h in m.get("payload", {}).get("headers", [])}
                 subj = subj or hd.get("subject", ""); d = datetime.fromtimestamp(int(m.get("internalDate", "0")) / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
                 frm = hd.get("from", ""); ppl.add(frm.lower())
@@ -315,11 +315,11 @@ def src_gmail(prof, cfg, since):
                         if x: return x
                     return ""
                 body = walk(m.get("payload", {})) or m.get("snippet", "")
-                body = "\n".join(l for l in body.splitlines() if not l.startswith(">"))[:1500]
+                body = "\n".join(l for l in body.splitlines() if not l.startswith(">")); body = body[:3000] + (" [mail is cut here]" if len(body) > 3000 else "")
                 parts.append(f"{frm}: {body}")
             if not parts: continue
             out.append(dict(id=f"gmail:{t['id']}", source="gmail", date=d, title=f"Email · {subj[:80]}", head=f"Email · {subj[:80]} ({d})",
-                            text=mail_text(parts), group=f"gmail:{t['id']}", people=" ".join(ppl), n_people=len(ppl),
+                            text=mail_text(parts, len(msgs)), group=f"gmail:{t['id']}", people=" ".join(ppl), n_people=len(ppl),
                             url=f"https://mail.google.com/mail/u/0/#all/{t['id']}"))
         page = j.get("nextPageToken")
         if not page: break
@@ -348,7 +348,8 @@ def ms_token(prof):
     j = httpx.post(f'https://login.microsoftonline.com/{c.get("tenant") or "common"}/oauth2/v2.0/token', timeout=20,
                    data={"client_id": c["client_id"], "grant_type": "refresh_token", "refresh_token": rt, "scope": MS_SCOPES}).json()
     if "access_token" not in j: raise RuntimeError(j.get("error_description", j.get("error", "token refresh failed"))[:140])
-    if j.get("refresh_token") and ref.startswith("keychain:"): keychain_set(ref[9:], j["refresh_token"])
+    if j.get("refresh_token") and ref.startswith("keychain:") and ms_cfg(prof): keychain_set(ref[9:], j["refresh_token"])
+    if not ms_cfg(prof): raise RuntimeError("Microsoft 365 was turned off")          # while the token was fetched
     _ms_tok.update(t=time.time(), v=j["access_token"]); return j["access_token"]
 
 def graph(prof, path, params=None, headers=None):
@@ -450,6 +451,7 @@ def src_teams_chat(prof, cfg, since):
         if (ch.get("lastUpdatedDateTime") or "")[:10] < since: continue
         try: msgs = graph(prof, f'/me/chats/{ch["id"]}/messages', {"$top": 50}).get("value", [])
         except Exception as e: gap(cfg, f'teams:{ch["id"][:40]}', f"{ch.get('topic') or 'a chat'}: {str(e)[:60]}", True); continue
+        if len(msgs) >= 50 and (msgs[-1].get("createdDateTime") or "")[:10] >= since: gap(cfg, f'teams:{ch["id"][:40]}', f"{ch.get('topic') or 'a chat'}: only the newest 50 messages are read")
         msgs = [m for m in msgs if m.get("messageType") == "message" and (m.get("createdDateTime") or "")[:10] >= since][::-1]
         if not msgs: continue
         names = [m.get("displayName") or "" for m in ch.get("members", [])]
@@ -503,8 +505,8 @@ def src_imap(prof, cfg, since):
             for i in ids[0].split()[-int(cfg.get("max_messages", 300)):]:
                 _, data = m.fetch(i, "(BODY.PEEK[])")
                 msg = email.message_from_bytes(data[0][1]); subj = dec(msg.get("Subject")); frm = email.utils.parseaddr(dec(msg.get("From")))
-                try: d = email.utils.parsedate_to_datetime(msg.get("Date")).date().isoformat()
-                except Exception: d = since
+                try: at = email.utils.parsedate_to_datetime(msg.get("Date")); d = at.date().isoformat(); at = at.timestamp()
+                except Exception: d = since; at = 0
                 body = ""
                 for part in msg.walk():
                     ct = part.get_content_type()
@@ -512,14 +514,14 @@ def src_imap(prof, cfg, since):
                         raw = part.get_payload(decode=True) or b""; t = raw.decode(part.get_content_charset() or "utf-8", errors="ignore")
                         body = t if ct == "text/plain" else BeautifulSoup(t, "html.parser").get_text("\n", strip=True)
                         if ct == "text/plain": break
-                body = "\n".join(l for l in body.splitlines() if not l.startswith(">"))[:1500]
+                body = "\n".join(l for l in body.splitlines() if not l.startswith(">")); body = body[:3000] + (" [mail is cut here]" if len(body) > 3000 else "")
                 key = re.sub(r"^((re|aw|fwd?|wg)\s*:\s*)+", "", subj, flags=re.I).strip().lower()[:80]
-                threads.setdefault(key, []).append((d, frm[0] or frm[1], subj, body))
+                threads.setdefault(key, []).append((d, frm[0] or frm[1], subj, body, at))
     finally:
         try: m.logout()
         except Exception: pass
     for key, ms in threads.items():
-        ms = sorted(ms); d = ms[-1][0]; subj = ms[-1][2]; ppl = {x[1].lower() for x in ms}
+        ms = sorted(ms, key=lambda x: (x[0], x[4])); d = ms[-1][0]; subj = ms[-1][2]; ppl = {x[1].lower() for x in ms}
         out.append(dict(id=f"imap:{hashlib.sha1(key.encode()).hexdigest()[:16]}", source="email", date=d, title=f"Email · {subj[:80]}", head=f"Email · {subj[:80]} ({d})",
                         text=mail_text([f"{x[1]}: {x[3]}" for x in ms]), group=f"imap:{key}", people=" ".join(ppl), n_people=len(ppl), url=None))
     return out
@@ -641,6 +643,7 @@ class Index:
             since = self.prof.since if not last else max(self.prof.since, (date.fromisoformat(last[:10]) - timedelta(days=2)).isoformat())
             started = datetime.now(timezone.utc).isoformat(); parent = NEEDS.get(name); had = parent and _cfg_for(self.prof, parent) is not None
             off_now = lambda: name in ID_PREFIX and (not on(name) or bool(had and _cfg_for(self.prof, parent) is None))      # it, or the account it uses
+            if name == "local_folder": self.drop_notes(cfg)
             try:
                 items = SOURCES[name](self.prof, cfg, since)
                 present = {f"local:{p}" for p in local_files(cfg)} if name == "local_folder" else None
@@ -650,12 +653,15 @@ class Index:
             self.status["errors"].pop(name, None)
             have = dict(self.db.execute("select id, hash from items where id like ?", ("live:%",))) if name == "wingman_live" else \
                    dict(self.db.execute("select id, hash from items where source in (?,?)", ({"granola_archive": "meeting", "gdrive": "drive", "onedrive": "drive", "outlook_mail": "email", "imap": "email", "teams_chat": "chat", "local_folder": "notes"}.get(name, name), name)))
+            def longer(it):         # one message from the Slack search never replaces the stored thread that starts with it; an edited message does replace the old one
+                t = self.db.execute("select text from items where id = ?", (it["id"],)).fetchone(); return bool(t and t[0].startswith(it["text"]))
             new = []; gone = []; off = self.forgotten(); items = [x for x in items if x["group"] not in off]
             for it in {x["id"]: x for x in items}.values():
                 h = hashlib.sha1((it["head"] + it["text"]).encode()).hexdigest()
-                if have.get(it["id"]) != h and not (it.get("part") and it["id"] in have): new.append((it, h))
+                if have.get(it["id"]) != h and not (it.get("part") and longer(it)): new.append((it, h))
             if new:
-                E = self.embed([f'{it["head"]}\n{it["text"]}' for it, _ in new])
+                try: E = self.embed([f'{it["head"]}\n{it["text"]}' for it, _ in new])
+                except Exception as e: self.status["errors"][name] = f"cannot prepare the text for the search: {type(e).__name__}: {e}"[:300]; continue
                 with self.writing:      # Forget and turning off wait here, so nothing deleted is written again
                   if off_now(): self.forget_source(name); continue      # turned off meanwhile
                   off = self.forgotten(); new, E = [x for x in new if x[0]["group"] not in off], E[[k for k, (it, _) in enumerate(new) if it["group"] not in off]]     # forgotten while it was read
@@ -684,6 +690,18 @@ class Index:
             with self.writing, self.db: n = self.db.execute("delete from items where date < ?", (cutoff,)).rowcount
             self.status["retention"] = {"days": days, "cutoff": cutoff, "deleted_now": n}
         self.status["last_refresh"] = datetime.now(timezone.utc).isoformat(); self.load()
+
+    def drop_notes(self, cfg):
+        """Deleted and excluded notes go first, folder by folder: not held up by another folder that is missing or by an error later."""
+        gone = []; have = self.db.execute("select id, grp from items where source='notes'").fetchall()
+        for root in [os.path.expanduser(p.strip()).rstrip("/") for p in str(cfg.get("paths", "")).split(",") if p.strip()]:
+            try: there = {f"local:{p}" for p in local_files({**cfg, "paths": root})}
+            except Exception: continue
+            gone += [(i, g) for i, g in have if g.startswith(f"local:{root}/") and g not in there]
+        if gone:
+            self.drop_briefs({g for _, g in gone})
+            with self.writing, self.db: self.db.executemany("delete from items where id = ?", [(i,) for i, _ in gone])
+            self.load()
 
     def forgotten(self): return {g for g, in self.db.execute("select grp from forgotten")}
 
@@ -954,7 +972,7 @@ def live_tail(prof, minutes=5, max_chars=4000):
     return "\n".join(out)[-max_chars:]
 
 CAL_Q = re.compile(r"\b(meetings?|calendar|appointments?|agenda|schedules?d?|sessions?|calls?|events?|busy|free|today|tonight|tomorrow|this week|next week|termine?|kalender|besprechung\w*|heute|morgen|toplant\w*|takvim\w*|bugün|yarın)\b", re.I)
-ABOUT_Q = re.compile(r"\b(accounts?|sources?|connections?|connected|konten|konto|quellen|hesap\w*)\b", re.I)
+ABOUT_Q = re.compile(r"\b(accounts?|sources?|connections?|apps?)\b.*\b(do|can|are) (you|wingman)\b|\byou\b.*\bconnected\b|\bis my \w+( \w+)? connected\b|\b(konten|quellen)\b.*\b(liest|nutzt|hast) du\b|\bhangi hesap\w*.*\bokuyorsun", re.I)
 def about_source(prof):
     """What Wingman reads, as one source: it must be able to say this about itself."""
     rows = [f"{c['label']}: " + ("off" if not c["connected"] else "on" + {"down": ", but it does not work now", "partial": ", read only in part"}.get(c["status"], "")) for c in connections(prof)["connections"]]
@@ -1201,10 +1219,12 @@ def build_brief(ix, event_id=None, model=None):
     blob += " " + " ".join(x["text"] for x in slack_hits)
     doc_ids = list(dict.fromkeys(re.findall(r"docs\.google\.com/(?:document|presentation|spreadsheets)/d/([A-Za-z0-9_-]{20,})", blob)))
     parts = []; gaps = []; n_docs = 0
-    for did in (doc_ids[:3] if tok else []):
+    drive = ((prof.p.get("sources") or {}).get("gdrive")); drive = drive is not None and drive.get("enabled", True)
+    for did in (doc_ids[:3] if tok and drive else []):
         try:
             t, txt, com = gdoc_text(tok, did); n_docs += 1; parts.append(f"## DOC: {t}\n{txt}\n## OPEN COMMENTS\n" + "\n".join(com))
         except Exception as e: parts.append(f"## DOC {did}: not readable ({type(e).__name__})"); gaps.append(f"a linked document ({str(e)[:40]})")
+    if doc_ids and tok and not drive: gaps.append(f"{len(doc_ids)} linked document{'s' * (len(doc_ids) > 1)} (Google Drive is off)")
     if doc_ids and not tok: gaps.append(f"{len(doc_ids)} linked document{'s' * (len(doc_ids) > 1)} (Google is not connected)")
     if len(doc_ids) > 3: gaps.append(f"{len(doc_ids) - 3} more linked documents")
     gaps += [f"{CONNECTORS.get({'granola_archive': 'granola'}.get(k, k), {'label': k})['label']}: not up to date (the last reading failed)" for k in ("slack", "granola_archive") if k in ix.status["errors"]]
@@ -1225,7 +1245,8 @@ def build_brief(ix, event_id=None, model=None):
             b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; time.sleep(10 * (attempt + 1))
         except Exception as e: b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; break
     b["context"] = [{"file": c["file"], "note": c["note"], "understood": c["understood"], "confirmed": c["confirmed"]} for c in ctx_list(prof, ev["id"])]
-    b.update({"event_id": ev["id"], "title": title, "start": start, "attendees": len(att), "docs": doc_ids, "gaps": gaps, "read": {"docs": n_docs, "slack": len(hits), "meetings": len(prev)}, "used": sorted({x["group"] for x in hits + prev_txt}), "built_at": datetime.now(timezone.utc).isoformat()})
+    b.update({"event_id": ev["id"], "title": title, "start": start, "end": ev.get("end", {}).get("dateTime"), "attendees": len(att), "docs": doc_ids, "gaps": gaps, "read": {"docs": n_docs, "slack": len(hits), "meetings": len(prev)}, "used": sorted({x["group"] for x in hits + prev_txt}), "built_at": datetime.now(timezone.utc).isoformat()})
+    if not prof.p.get("calendar"): return None          # turned off while the brief was made
     with ix.writing:            # Forget and turning off wait until the file is there, and then delete it
         now = {g for g, in ix.db.execute("select distinct grp from items")}
         stale = bool(set(b["used"]) - now or (tok and n_docs and not _cfg_for(prof, "google") and has_google))          # forgotten or turned off while the brief was made
@@ -1308,13 +1329,15 @@ def build_recap(ix, fname=None):
 
 # ---------- today board (desktop widget + panel): left today, done today, open actions ----------
 def _brief_for_time(prof, st, window_min=45):
-    bd = os.path.join(prof.store, "briefs"); best = None
+    """The brief of the meeting that a recording belongs to: the running one, else the one that starts in 10 min or less. None = a call that is not in the calendar."""
+    bd = os.path.join(prof.store, "briefs"); run = nxt = None
     for f in os.listdir(bd) if os.path.isdir(bd) else []:
-        try: b = json.load(open(os.path.join(bd, f))); bs = datetime.fromisoformat(b["start"])
+        try:
+            b = json.load(open(os.path.join(bd, f))); bs = datetime.fromisoformat(b["start"]); en = datetime.fromisoformat(b["end"]) if b.get("end") else bs + timedelta(minutes=window_min)
         except Exception: continue
-        late = (st - bs).total_seconds(); dt = abs(late)          # a recording can start 10 min early, not more: before that it is another call
-        if -600 <= late < window_min * 60 and (best is None or dt < best[0]): best = (dt, b)
-    return best[1] if best else None
+        if bs <= st < en: run = max(run or (bs, b), (bs, b), key=lambda x: x[0])
+        elif timedelta(0) < bs - st <= timedelta(minutes=10): nxt = min(nxt or (bs, b), (bs, b), key=lambda x: x[0])
+    return (run or nxt or (None, None))[1]
 
 def recap_list(prof, days=7):
     """Stored recaps, newest first, with meeting title/event (from the matching brief) and their actions."""
@@ -1862,6 +1885,8 @@ def serve(prof, port, refresh_minutes):
                             if os.path.exists(f) and not any(x["file"] == items[i]["file"] for k, x in enumerate(items) if k != i): os.remove(f)
                             items.pop(i)
                         ctx_save(prof, ev, items)
+                        bf = os.path.join(prof.store, "briefs", ev + ".json"); ix.gen += 1          # ready answers and the brief were made with the old files
+                        if self.path == "/context/remove" and os.path.exists(bf): os.remove(bf)
                     out = json.dumps({"items": items}).encode()
                 except Exception as e: out = json.dumps({"error": f"{type(e).__name__}: {e}"[:200]}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return

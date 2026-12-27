@@ -430,6 +430,60 @@ def before_last_week_stays_before():
 def newest_mail_of_a_long_thread_is_kept():
     t = S.mail_text([f"Ana: mail {k} " + "word " * 280 for k in range(9)] + ["Ana: it is cancelled"], 14); assert t.startswith("Ana: it is cancelled") and "older mails" in t and len(t) < 7000
 
+@test
+def account_list_is_not_a_question_about_wingman():
+    for q in ("Who owns the final account list?", "Which accounts are in the holdout?", "What is the source of the numbers?", "Do we have a connection to the CRM?"): assert not S.ABOUT_Q.search(q), q
+    for q in ("Which of my accounts do you read?", "What are you connected to?", "Which sources do you use?", "Is my Gmail connected?", "Welche Konten liest du?"): assert S.ABOUT_Q.search(q), q
+
+# ---------- repair after the last check ----------
+@test
+def edited_slack_message_is_updated():
+    ix = index(prof({"slack": {}})); it = lambda t: _it("slack:C1:1", source="slack", group="C1:1", text=t, part=True)
+    for t in ("Ana: approved for Friday", "Ana: cancelled for Friday"):
+        with source("slack", lambda *a: [it(t)]): ix.refresh()
+    assert "cancelled" in ix.items[0]["text"], ix.items[0]["text"]
+@test
+def recording_gets_the_running_meeting():
+    p = prof(calendar={"demo_events": "x"}); now = datetime.now(timezone.utc); os.makedirs(p.store + "/briefs")
+    for n, a, b in (("A", -20, 5), ("B", 5, 35)): json.dump({"event_id": n, "start": (now + timedelta(minutes=a)).isoformat(), "end": (now + timedelta(minutes=b)).isoformat()}, open(f"{p.store}/briefs/{n}.json", "w"))
+    f = lambda m: (S._brief_for_time(p, (now + timedelta(minutes=m)).astimezone()) or {}).get("event_id"); assert f(0) == "A" and f(4) == "A" and f(6) == "B" and f(36) is None, (f(0), f(4), f(6), f(36))
+    os.remove(p.store + "/briefs/B.json"); assert f(6) is None, "a meeting that is over"
+@test
+def deleted_note_goes_also_when_another_folder_is_missing():
+    a, b = tempfile.mkdtemp(), tempfile.mkdtemp(); open(a + "/x.md", "w").write("# X\nthe secret plan of this year"); open(b + "/y.md", "w").write("# Y\nanother note of this year"); ix = index(prof({"local_folder": {"paths": f"{a}, {b}"}})); ix.refresh(); assert len(ix.items) == 2
+    os.remove(a + "/x.md"); os.rename(b, b + "x"); ix.refresh(); assert [x["title"] for x in ix.items if "secret" in x["text"]] == [] and len(ix.items) == 1, [x["group"] for x in ix.items]
+@test
+def failure_of_the_search_model_is_told():
+    ix = index(prof({"granola_archive": {}})); old = S.Index.embed; S.Index.embed = lambda *a, **k: 1 / 0
+    try:
+        with source("granola_archive", lambda *a: [_it("m1:s0")]): ix.refresh()
+    finally: S.Index.embed = old
+    assert "granola_archive" in ix.status["errors"]
+@test
+def drive_off_means_no_linked_documents():
+    p = prof(calendar={"google_oauth_file": "x"}); google(p, None); ix = index(p); e = ev("e1", 30); e["description"] = "https://docs.google.com/document/d/" + "a" * 30; S.find_event = lambda *a, **k: e; S.llm_struct = lambda *a, **k: {"purpose": "x"}; old = S.gdoc_text, S.google_token
+    S.google_token = lambda *a: "t"; S.gdoc_text = lambda *a: 1 / 0 if False else ("Secret doc", "text", [])
+    try: b = S.build_brief(ix, "e1"); assert b["read"]["docs"] == 0 and any("Drive is off" in g for g in b["gaps"]), b["gaps"]; p.p["sources"] = {"gdrive": {}}; assert S.build_brief(ix, "e1")["read"]["docs"] == 1
+    finally: S.gdoc_text, S.google_token = old
+@test
+def calendar_off_while_the_brief_is_made():
+    p = prof(calendar={"demo_events": "x"}); ix = index(p); S.find_event = lambda *a, **k: ev("e1", 5)
+    def model(*a, **k): p.p.pop("calendar"); return {"purpose": "x"}
+    S.llm_struct = model; assert not S.build_brief(ix, "e1") and not os.path.exists(p.store + "/briefs/e1.json")
+@test
+def removed_file_leaves_the_brief():
+    p = prof(calendar={"demo_events": "x"}); ix = index(p); _briefs(p, [("e1", 5)]); d = tempfile.mkdtemp(); open(d + "/a.md", "w").write("t"); S.llm_struct = lambda *a, **k: {"understood": "u"}; S.ctx_add(ix, "e1", d + "/a.md", ""); g = ix.gen
+    with server(p, ix) as get: get("/context/remove", {"event_id": "e1", "index": 0})
+    assert not os.path.exists(p.store + "/briefs/e1.json") and ix.gen > g
+@test
+def microsoft_token_does_not_come_back():
+    p = prof(accounts={"microsoft": {"client_id": "c", "refresh_token": "r"}}); S._ms_tok.update(v=None)
+    def post(*a, **k): p.p["accounts"].pop("microsoft"); return R(js={"access_token": "t"})
+    with web(post=post):
+        try: S.ms_token(p)
+        except RuntimeError: pass
+    assert S._ms_tok["v"] is None, "the token of the account that is off"
+
 @contextlib.contextmanager
 def server(p, ix=None):
     """The real server of `serve`, on a free port, without its loops."""

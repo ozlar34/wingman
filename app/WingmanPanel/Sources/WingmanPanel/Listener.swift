@@ -404,8 +404,8 @@ final class SystemTap {
   private func set(_ s: String) { status = s; onStatus?(s) }
   private func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 }) }
   /// Short, but a decision: never dropped as a fragment.
-  private static let decisive = Set("yes yeah yep no nope not never agreed agree approved approve ok okay sure correct right exactly deal done confirmed rejected stop wait today tomorrow monday tuesday wednesday thursday friday changes ja nein genau einverstanden".split(separator: " ").map(String.init))
-  private static let turns = Set("no not never none nothing cannot without don won can isn aren doesn didn shouldn wouldn nicht kein keine nie".split(separator: " ").map(String.init))
+  private static let decisive = Set("cancel ship go launch send reject decline accept perfect maybe later yes yeah yep no nope not never agreed agree approved approve ok okay sure correct right exactly deal done confirmed rejected stop wait today tomorrow monday tuesday wednesday thursday friday changes ja nein genau einverstanden".split(separator: " ").map(String.init))
+  private static let turns = Set("approve approved reject rejected accept accepted decline declined agree disagree start stop cancel cancelled delay delayed before after more less increase decrease open close closed buy sell keep remove add with against yes no not never none nothing cannot without don won can isn aren doesn didn shouldn wouldn nicht kein keine nie".split(separator: " ").map(String.init))
   private func tokens(_ t: String) -> [String] { t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }
   /// The same sentence through the loudspeaker? Not when a "not" or a number is in only one of the two.
   private func hard(_ t: String) -> Set<String> { Set(tokens(t).filter { Self.turns.contains($0) || $0.contains(where: \.isNumber) }) }
@@ -423,7 +423,7 @@ final class SystemTap {
   }
   private func write(_ l: [String: Any], _ k: Talk) {
     let text = l["text"] as? String ?? ""; let w = words(text)
-    if text.split(separator: " ").count < 3 && !text.contains("?") && !tokens(text).contains(where: { Self.decisive.contains($0) || $0.contains(where: \.isNumber) }) { return }      // drop fragments ("Peace.", "It's it")
+    if text.split(separator: " ").count < 2 && !text.contains("?") && !tokens(text).contains(where: { Self.decisive.contains($0) || $0.contains(where: \.isNumber) }) { return }      // drop fragments ("Peace.", "It's it")
     if (l["speaker"] as? String) == "others" { k.recentOthers.append((Date(), w, tokens(text), l)); k.recentOthers = k.recentOthers.filter { Date().timeIntervalSince($0.at) < 40 } }
     else {   // hold my lines 3 s: if the meeting audio says the same, it was speaker echo -> drop
       lineNo += 1; let x = Mine(n: lineNo, line: l, text: text, words: w); k.waiting.append(x)
