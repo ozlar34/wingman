@@ -250,7 +250,7 @@ final class SystemTap {
   let sysConv = Converter16k()
   var me: Segmenter?; var others: Segmenter?; var outPath: String { talk.path }
   /// One recording. The last words of a meeting are still written here when the next one has started.
-  final class Talk { var path = "", out: FileHandle?, recentOthers: [(Date, Set<String>, [String])] = [], waiting: [Mine] = [], live = true }
+  final class Talk { var path = "", out: FileHandle?, recentOthers: [(at: Date, words: Set<String>, tokens: [String], line: [String: Any])] = [], waiting: [Mine] = [], live = true }
   private var talk = Talk()
   var running = false; var status = "idle"
   var onStatus: ((String) -> Void)?
@@ -414,10 +414,17 @@ final class SystemTap {
     func once(_ x: [String]) -> [String] { x.filter { w in x.filter { $0 == w }.count == 1 } }
     let A = once(a), B = once(b), both = Set(A).intersection(B); return A.filter(both.contains) == B.filter(both.contains)
   }
+  /// An echo is heard while the other person speaks. The same words said after them are a real answer ("I reject the plan" after "I approve the plan").
+  static func sameTime(_ mine: [String: Any], _ their: [String: Any]) -> Bool {
+    func span(_ l: [String: Any], _ a: String, _ b: String) -> (Double, Double) { (l[a] as? Double ?? 0, l[b] as? Double ?? 0) }
+    let late = max(mine["lag_s"] as? Double ?? 0, their["lag_s"] as? Double ?? 0) > 3       // the clock time is only right when the speech model keeps up
+    let a = late ? span(mine, "start_s", "end_s") : span(mine, "w_start", "w_end"), b = late ? span(their, "start_s", "end_s") : span(their, "w_start", "w_end")
+    return min(a.1, b.1) - max(a.0, b.0) > 0.5 * max(0.1, a.1 - a.0)
+  }
   private func write(_ l: [String: Any], _ k: Talk) {
     let text = l["text"] as? String ?? ""; let w = words(text)
     if text.split(separator: " ").count < 3 && !text.contains("?") && !tokens(text).contains(where: { Self.decisive.contains($0) || $0.contains(where: \.isNumber) }) { return }      // drop fragments ("Peace.", "It's it")
-    if (l["speaker"] as? String) == "others" { k.recentOthers.append((Date(), w, tokens(text))); k.recentOthers = k.recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
+    if (l["speaker"] as? String) == "others" { k.recentOthers.append((Date(), w, tokens(text), l)); k.recentOthers = k.recentOthers.filter { Date().timeIntervalSince($0.at) < 40 } }
     else {   // hold my lines 3 s: if the meeting audio says the same, it was speaker echo -> drop
       lineNo += 1; let x = Mine(n: lineNo, line: l, text: text, words: w); k.waiting.append(x)
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -432,7 +439,7 @@ final class SystemTap {
   private var lineNo = 0
   private func commitMine(_ x: Mine, _ k: Talk) {
     let mine = tokens(x.text), h = hard(x.text)
-    for (at, o, their) in k.recentOthers where Date().timeIntervalSince(at) < 20 && !x.words.isEmpty && h == hard(their.joined(separator: " ")) && Self.sameOrder(mine, their) && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
+    for (_, o, their, line) in k.recentOthers where Self.sameTime(x.line, line) && !x.words.isEmpty && h == hard(their.joined(separator: " ")) && Self.sameOrder(mine, their) && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
     commit(x.line, x.text, k)
   }
   private func commit(_ l0: [String: Any], _ text: String, _ k: Talk) {

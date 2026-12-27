@@ -63,6 +63,14 @@ def gap(cfg, key, text, again=False):
     """A source tells what it could not read. key: "cap" (a limit) or one item. again=True: a short problem, so the same time window is read again next time."""
     cfg.setdefault("_gaps", {})[key] = (text, again)
 
+def mail_text(mails, n=None, room=6000):
+    """A mail thread as text, the newest mail first: when it is too long, the old end is left out, and the text says so."""
+    out = []; n = n or len(mails)
+    for x in reversed(mails):
+        if out and sum(map(len, out)) + len(x) > room: break
+        out.append(x)
+    return "\n".join(out) + (f"\n[{n - len(out)} older mails of this thread are not here]" if n > len(out) else "")
+
 def web_json(what, resp):
     """The JSON of a web answer; anything but success is an error with the reason, never an empty result."""
     if resp.status_code != 200: raise RuntimeError(f"{what} HTTP {resp.status_code}: {resp.text[:120]}")
@@ -111,7 +119,7 @@ def src_slack(prof, cfg, since):
         if not cur: break
     oldest = str(datetime.fromisoformat(since).replace(tzinfo=timezone.utc).timestamp()); out = []
     have = set()
-    def add(ch_id, ch_name, m, thread):
+    def add(ch_id, ch_name, m, thread, part=False):
         if (ch_id, m["ts"]) in have: return          # the search finds the first message of a thread again, without its replies
         lines = [f'{users.get(t.get("user"), t.get("user"))}: {t.get("text","")}' for t in thread]
         if sum(len(x.split()) for x in lines) < 6: return
@@ -122,7 +130,7 @@ def src_slack(prof, cfg, since):
         d = datetime.fromtimestamp(float(m["ts"]), tz=timezone.utc).strftime("%Y-%m-%d")
         for k, txt in enumerate(parts):
             out.append(dict(id=f'slack:{ch_id}:{m["ts"]}' + (f":{k}" if k else ""), source="slack", date=d, title=f"Slack #{ch_name}", head=f"Slack #{ch_name} ({d}{f', part {k + 1} of {len(parts)}' if len(parts) > 1 else ''})", text=txt,
-                        group=f'{ch_id}:{m.get("thread_ts", m["ts"])}', people=" ".join({(users.get(t.get("user")) or "").lower() for t in thread}), n_people=0,
+                        group=f'{ch_id}:{m.get("thread_ts", m["ts"])}', people=" ".join({(users.get(t.get("user")) or "").lower() for t in thread}), n_people=0, part=part,
                         url=f'https://{cfg.get("workspace", "app.slack.com")}/archives/{ch_id}/p{m["ts"].replace(".", "")}'))
     for ch in cfg.get("channels", []):
         name = ch; cur = ""
@@ -143,7 +151,7 @@ def src_slack(prof, cfg, since):
         for page in range(1, 11):
             j = call("search.messages", query=q, count=100, page=page, sort="timestamp"); ms = j.get("messages", {})
             for x in ms.get("matches", []):
-                ch = x.get("channel", {}); add(ch.get("id"), ch.get("name") or "DM", x, [x])
+                ch = x.get("channel", {}); add(ch.get("id"), ch.get("name") or "DM", x, [x], part=True)      # one message, maybe of a longer thread
             if page >= (ms.get("paging") or {}).get("pages", 0): break
             if page == 10: gap(cfg, "cap", "only the newest 1,000 of your messages and mentions are read")
     return out
@@ -202,12 +210,6 @@ def src_wingman_live(prof, cfg, since):
     """Wingman's own live transcripts (store/live/*.jsonl). One session per file; title from the matching brief if any."""
     d = os.path.join(prof.store, "live"); out = []
     if not os.path.isdir(d): return out
-    briefs = []
-    bd = os.path.join(prof.store, "briefs")
-    if os.path.isdir(bd):
-        for f in os.listdir(bd):
-            try: b = json.load(open(os.path.join(bd, f))); briefs.append((datetime.fromisoformat(b["start"]), b))
-            except Exception: pass
     for f in sorted(os.listdir(d)):
         if not f.endswith(".jsonl"): continue
         try: st = datetime.strptime(f[:17], "%Y-%m-%d_%H%M%S").astimezone()
@@ -215,8 +217,7 @@ def src_wingman_live(prof, cfg, since):
         if st.date().isoformat() < since: continue
         lines = [json.loads(l) for l in open(os.path.join(d, f)) if l.strip()]
         if not lines: continue
-        match = min(briefs, key=lambda x: abs((x[0] - st).total_seconds()), default=None)
-        b = match[1] if match and abs((match[0] - st).total_seconds()) < 45 * 60 else None
+        b = _brief_for_time(prof, st)
         title = (b or {}).get("title") or f"Wingman session {st.strftime('%H:%M')}"
         names = " ".join(p.get("name", "") for p in (b or {}).get("people", [])).lower()
         head = f"{title} ({st.date().isoformat()}; live transcript by Wingman)"
@@ -269,7 +270,8 @@ def src_confluence(prof, cfg, since):
                       params={"cql": cql, "limit": 50, "start": start, "expand": "body.storage,version,space"}))
         res = j.get("results", [])
         for pg in res:
-            body = BeautifulSoup((pg.get("body", {}).get("storage", {}) or {}).get("value", ""), "html.parser").get_text("\n", strip=True)[:12000]
+            body = BeautifulSoup((pg.get("body", {}).get("storage", {}) or {}).get("value", ""), "html.parser").get_text("\n", strip=True)
+            if len(body) > 60000: gap(cfg, f"confluence:{pg['id']}", f"{pg.get('title', '')}: only the first part is read (long page)"); body = body[:60000]
             d = (pg.get("version") or {}).get("when", "")[:10]; title = pg.get("title", ""); url = f"https://{site}/wiki" + (pg.get("_links") or {}).get("webui", "")
             for k in range(0, max(1, len(body)), 2000):
                 out.append(dict(id=f"confluence:{pg['id']}:{k}", source="confluence", date=d, title=title, head=f"Confluence · {title} ({d})",
@@ -317,7 +319,7 @@ def src_gmail(prof, cfg, since):
                 parts.append(f"{frm}: {body}")
             if not parts: continue
             out.append(dict(id=f"gmail:{t['id']}", source="gmail", date=d, title=f"Email · {subj[:80]}", head=f"Email · {subj[:80]} ({d})",
-                            text="\n".join(parts)[:3000], group=f"gmail:{t['id']}", people=" ".join(ppl), n_people=len(ppl),
+                            text=mail_text(parts), group=f"gmail:{t['id']}", people=" ".join(ppl), n_people=len(ppl),
                             url=f"https://mail.google.com/mail/u/0/#all/{t['id']}"))
         page = j.get("nextPageToken")
         if not page: break
@@ -410,11 +412,11 @@ def src_outlook_mail(prof, cfg, since):
         threads.setdefault(m.get("conversationId") or m["webLink"], []).append(m)
     out = []
     for cid, ms in threads.items():
-        ms = sorted(ms, key=lambda x: x["receivedDateTime"])[-6:]; subj = ms[-1].get("subject") or ""; d = ms[-1]["receivedDateTime"][:10]
+        ms = sorted(ms, key=lambda x: x["receivedDateTime"]); subj = ms[-1].get("subject") or ""; d = ms[-1]["receivedDateTime"][:10]
         ppl = {((m.get("from") or {}).get("emailAddress") or {}).get("name", "").lower() for m in ms}
-        body = "\n".join(f'{((m.get("from") or {}).get("emailAddress") or {}).get("name", "")}: ' + "\n".join(l for l in (m.get("body") or {}).get("content", "").splitlines() if not l.startswith(">"))[:1500] for m in ms)
+        body = mail_text([f'{((m.get("from") or {}).get("emailAddress") or {}).get("name", "")}: ' + "\n".join(l for l in (m.get("body") or {}).get("content", "").splitlines() if not l.startswith(">"))[:1500] for m in ms])
         out.append(dict(id=f"outlook:{hashlib.sha1(cid.encode()).hexdigest()[:16]}", source="email", date=d, title=f"Email · {subj[:80]}", head=f"Email · {subj[:80]} ({d})",
-                        text=body[:3000], group=f"outlook:{cid[:40]}", people=" ".join(ppl), n_people=len(ppl), url=ms[-1].get("webLink")))
+                        text=body, group=f"outlook:{cid[:40]}", people=" ".join(ppl), n_people=len(ppl), url=ms[-1].get("webLink")))
     return out
 
 def src_onedrive(prof, cfg, since):
@@ -430,7 +432,8 @@ def src_onedrive(prof, cfg, since):
             if r.status_code != 200: gap(cfg, key, f"{name}: not readable (HTTP {r.status_code})", r.status_code == 429 or r.status_code >= 500); continue
             if len(r.content) > 20_000_000: gap(cfg, key, f"{name}: too big (over 20 MB)"); continue
             with tempfile.NamedTemporaryFile(suffix=os.path.splitext(name)[1]) as f:
-                f.write(r.content); f.flush(); txt = file_text(f.name, 12000) if not name.lower().endswith((".md", ".txt")) else r.text[:12000]
+                f.write(r.content); f.flush(); txt = file_text(f.name, 60001) if not name.lower().endswith((".md", ".txt")) else r.text[:60001]
+            if len(txt) > 60000: gap(cfg, key, f"{name}: only the first part is read (long file)"); txt = txt[:60000]
         except Exception as e: gap(cfg, key, f"{name}: {type(e).__name__}", isinstance(e, httpx.TransportError)); continue
         for k in range(0, max(1, len(txt)), 2000):
             out.append(dict(id=f"onedrive:{ref['id']}:{k}", source="drive", date=d, title=name, head=f"OneDrive · {name} ({d})", text=txt[k:k + 2200],
@@ -516,9 +519,9 @@ def src_imap(prof, cfg, since):
         try: m.logout()
         except Exception: pass
     for key, ms in threads.items():
-        ms = sorted(ms)[-6:]; d = ms[-1][0]; subj = ms[-1][2]; ppl = {x[1].lower() for x in ms}
+        ms = sorted(ms); d = ms[-1][0]; subj = ms[-1][2]; ppl = {x[1].lower() for x in ms}
         out.append(dict(id=f"imap:{hashlib.sha1(key.encode()).hexdigest()[:16]}", source="email", date=d, title=f"Email · {subj[:80]}", head=f"Email · {subj[:80]} ({d})",
-                        text="\n".join(f"{x[1]}: {x[3]}" for x in ms)[:3000], group=f"imap:{key}", people=" ".join(ppl), n_people=len(ppl), url=None))
+                        text=mail_text([f"{x[1]}: {x[3]}" for x in ms]), group=f"imap:{key}", people=" ".join(ppl), n_people=len(ppl), url=None))
     return out
 
 LOCAL_EXT = (".md", ".markdown", ".txt", ".org", ".docx", ".pptx", ".pdf")
@@ -636,24 +639,25 @@ class Index:
             if name == "local_folder": cfg["_known"] = dict(self.db.execute("select grp, date from items where source='notes'"))
             last = dict(self.db.execute("select source, last from runs")).get(name)
             since = self.prof.since if not last else max(self.prof.since, (date.fromisoformat(last[:10]) - timedelta(days=2)).isoformat())
-            started = datetime.now(timezone.utc).isoformat()
+            started = datetime.now(timezone.utc).isoformat(); parent = NEEDS.get(name); had = parent and _cfg_for(self.prof, parent) is not None
+            off_now = lambda: name in ID_PREFIX and (not on(name) or bool(had and _cfg_for(self.prof, parent) is None))      # it, or the account it uses
             try:
                 items = SOURCES[name](self.prof, cfg, since)
                 present = {f"local:{p}" for p in local_files(cfg)} if name == "local_folder" else None
             except Exception as e:
                 self.status["errors"][name] = f"{type(e).__name__}: {e}"[:300]; continue
-            if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off while it was read
+            if off_now(): self.forget_source(name); continue      # turned off while it was read
             self.status["errors"].pop(name, None)
             have = dict(self.db.execute("select id, hash from items where id like ?", ("live:%",))) if name == "wingman_live" else \
                    dict(self.db.execute("select id, hash from items where source in (?,?)", ({"granola_archive": "meeting", "gdrive": "drive", "onedrive": "drive", "outlook_mail": "email", "imap": "email", "teams_chat": "chat", "local_folder": "notes"}.get(name, name), name)))
             new = []; gone = []; off = self.forgotten(); items = [x for x in items if x["group"] not in off]
             for it in {x["id"]: x for x in items}.values():
                 h = hashlib.sha1((it["head"] + it["text"]).encode()).hexdigest()
-                if have.get(it["id"]) != h: new.append((it, h))
+                if have.get(it["id"]) != h and not (it.get("part") and it["id"] in have): new.append((it, h))
             if new:
                 E = self.embed([f'{it["head"]}\n{it["text"]}' for it, _ in new])
                 with self.writing:      # Forget and turning off wait here, so nothing deleted is written again
-                  if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off meanwhile
+                  if off_now(): self.forget_source(name); continue      # turned off meanwhile
                   off = self.forgotten(); new, E = [x for x in new if x[0]["group"] not in off], E[[k for k, (it, _) in enumerate(new) if it["group"] not in off]]     # forgotten while it was read
                   with self.writing, self.db:
                       self.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -663,8 +667,8 @@ class Index:
                 gone = [(i,) for i, g in self.db.execute("select id, grp from items where source='notes'") if g not in present or (g in again and i not in ids)]
                 with self.writing, self.db: self.db.executemany("delete from items where id = ?", gone)
             if name != "local_folder" and items:        # a document or a thread that got shorter leaves no old end
-                ids = {x["id"] for x in items}; whole = {x["group"] for x in items} if name in ("gdrive", "confluence", "onedrive", "granola_archive", "wingman_live") else set()
-                gone = [(i,) for i, g in self.db.execute("select id, grp from items") if i not in ids and (g in whole or (name == "slack" and re.sub(r"^(slack:[^:]+:[^:]+):\d+$", r"\1", i) in ids))]
+                ids = {x["id"] for x in items if not x.get("part")}; whole = {x["group"] for x in items} if name in ("gdrive", "confluence", "onedrive", "granola_archive", "wingman_live") else set()
+                gone = [(i,) for i, g in self.db.execute("select id, grp from items where source not in ('notes')") if i not in ids and (g in whole or (name == "slack" and re.sub(r"^(slack:[^:]+:[^:]+):\d+$", r"\1", i) in ids))]
                 with self.writing, self.db: self.db.executemany("delete from items where id = ?", gone)
             if new or gone: self.load()          # at once: the other sources can still take minutes
             gaps = cfg["_gaps"]; again = [t for t, a in gaps.values() if a]
@@ -689,18 +693,19 @@ class Index:
         for f in os.listdir(bd) if os.path.isdir(bd) else []:
             try: b = json.load(open(os.path.join(bd, f)))
             except Exception: continue
-            if "used" not in b or groups & set(b["used"] or []) or (all_with_docs and (b.get("read") or {}).get("docs")): os.remove(os.path.join(bd, f))
+            if groups is None or "used" not in b or groups & set(b["used"] or []) or (all_with_docs and (b.get("read") or {}).get("docs")): os.remove(os.path.join(bd, f))
 
     def forget(self, group):
         """Delete one meeting: its items, its stored files, and the briefs that were made from it."""
-        with self.writing, self.db: self.db.execute("insert or ignore into forgotten values (?)", (group,)); n = self.db.execute("delete from items where grp = ?", (group,)).rowcount
-        st = self.prof.store; tmp = os.path.join(st, "forgotten.json.tmp"); json.dump(sorted(self.forgotten()), open(tmp, "w")); os.replace(tmp, tmp[:-4])      # archive_granola.py reads it
-        files = [os.path.join(st, "meetings", group + ".json")]
-        if group.startswith("live:"): f = group[5:]; files = [os.path.join(st, "live", f), os.path.join(st, "recaps", f.replace(".jsonl", ".json"))]
-        self.drop_briefs({group})
-        for p in files:
-            if os.path.exists(p): os.remove(p)
-        self.load(); _board_cache["t"] = 0; return n
+        with self.writing:          # one after the other, to the end
+            with self.db: self.db.execute("insert or ignore into forgotten values (?)", (group,)); n = self.db.execute("delete from items where grp = ?", (group,)).rowcount
+            st = self.prof.store; tmp = os.path.join(st, "forgotten.json.tmp"); json.dump(sorted(self.forgotten()), open(tmp, "w")); os.replace(tmp, tmp[:-4])      # archive_granola.py reads it
+            files = [os.path.join(st, "meetings", group + ".json")]
+            if group.startswith("live:"): f = group[5:]; files = [os.path.join(st, "live", f), os.path.join(st, "recaps", f.replace(".jsonl", ".json"))]
+            self.drop_briefs({group})
+            for p in files:
+                if os.path.exists(p): os.remove(p)
+            self.load(); _board_cache["t"] = 0; return n
 
     def load(self):
         with self.writing: self._load()         # read and swap in one step: an older copy never replaces a newer one
@@ -881,7 +886,7 @@ def retrieve(ix, q, live=False):
             except Exception: pass
         sq = " ".join([sq] + alts)
         sc = dense + float(prof.p.get("keyword_weight", 0.35)) * ix.bm25(q + " " + sq) + np.array([recency(x["date"], today) for x in items], np.float32)
-    if re.search(r"(?i)\b(last|past) week\b|\bletzte\w* woche\b", q):       # people also mean the days since then: from Monday of the week before, up to today
+    if re.search(r"(?i)\b(last|past) week\b|\bletzte\w* woche\b", q) and not re.search(r"(?i)\b(before|until|till|prior to|earlier than|since|after|vor|bis|seit)\b.*\b(last week|past week|letzte)", q):       # people also mean the days since then: from Monday of the week before, up to today
         mon = today - timedelta(days=today.weekday() + 7); pq["after"] = min(x for x in (pq.get("after"), mon.isoformat(), (today - timedelta(days=7)).isoformat()) if x) if pq.get("after") and pq["after"] >= (mon - timedelta(days=7)).isoformat() else mon.isoformat(); pq["before"] = today.isoformat()
     ids = [i.lower() for i in re.findall(r"[A-Za-z]+-\d+|!\d+", q)]
     ppl = [p.lower() for p in pq.get("people") or []]; srcs = set(pq.get("sources") or []); srcs |= {"gmail"} if "email" in srcs else set()
@@ -1129,8 +1134,8 @@ def gdoc_text(tok, doc_id, max_chars=12000):
     def tabs(ts):
         for t in ts: walk(t.get("documentTab", {}).get("body", {}).get("content", [])); tabs(t.get("childTabs", []))
     tabs(d.get("tabs", []))
-    cm = httpx.get(f"https://www.googleapis.com/drive/v3/files/{doc_id}/comments", headers=H, timeout=40,
-                   params={"fields": "comments(author/displayName,content,quotedFileContent/value,resolved)", "pageSize": 100}).json()
+    cm = web_json("Google Docs comments", httpx.get(f"https://www.googleapis.com/drive/v3/files/{doc_id}/comments", headers=H, timeout=40,
+                   params={"fields": "comments(author/displayName,content,quotedFileContent/value,resolved)", "pageSize": 100}))
     comments = [f'- {c["author"]["displayName"]} on "{(c.get("quotedFileContent") or {}).get("value", "")[:80]}": {c["content"][:300]}'
                 for c in cm.get("comments", []) if not c.get("resolved")]
     return d.get("title", ""), "\n".join(out)[:max_chars], comments
@@ -1658,6 +1663,7 @@ def disconnect(prof, cid):
     save_profile(prof); _health.pop(cid, None); ix = _ix_ref.get("ix")
     for k in [cid] + [k for k, v in NEEDS.items() if v == cid]:
         if ix: ix.forget_source(k)          # turned off = gone from the answers now
+    if ix and not prof.p.get("calendar") and (cid.startswith("calendar_") or cid in ("google", "microsoft")): ix.drop_briefs(None); _ev_cache["t"] = 0       # briefs are made for meetings of the calendar
     if ix and cid == "google": ix.drop_briefs(set(), True)      # linked documents were read through this sign-in
     return {"id": cid, "status": "off"}
 
@@ -1809,7 +1815,7 @@ def serve(prof, port, refresh_minutes):
                 out = json.dumps(current_meeting(prof) or {}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
             if self.path != "/health": self.send_error(404); return
-            body = json.dumps({"items": len(ix.items), "by_source": Counter(x["source"] for x in ix.items), **ix.status}).encode()
+            body = json.dumps({"items": len(ix.items), "gen": ix.gen, "by_source": Counter(x["source"] for x in ix.items), **ix.status}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
         def do_POST(self):
             if self.path == "/forget":
@@ -1881,10 +1887,10 @@ def serve(prof, port, refresh_minutes):
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
             if self.path == "/next":
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0) or b"{}")
-                t0 = time.time()
+                t0 = time.time(); gen = ix.gen
                 try: nq, txt, srcs = prefetch_next(ix, body.get("q", ""), body.get("answer", ""))
                 except Exception as e: nq, txt, srcs = "", "", []
-                out = json.dumps({"question": nq, "answer": txt, "sources": srcs, "t_s": round(time.time() - t0, 2)}).encode()
+                out = json.dumps({"question": nq, "answer": txt, "sources": srcs, "gen": gen, "t_s": round(time.time() - t0, 2)}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
             if self.path != "/ask": self.send_error(404); return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0) or b"{}")

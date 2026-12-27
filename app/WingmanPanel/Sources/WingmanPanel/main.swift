@@ -250,6 +250,7 @@ struct DemoBackdrop: View {
     if live.profile != p.name { live.profile = p.name; m.port = String(p.port); listener.profile = p; settings.port = String(p.port); live.brief = nil; refreshBrief() }
   }
   func routeProfile(completion: @escaping () -> Void = {}) {
+    if live.showBrief, opened?.id == live.brief?.event_id, opened != nil { completion(); return }      // a brief from Today is open: stay in its profile
     if profileChoice != "auto" { activate(profileChoice); completion(); return }
     guard profiles.count > 1 else { if let p = profiles.first { activate(p.name) }; completion(); return }
     let g = DispatchGroup(); var hits: [(String, Date)] = []
@@ -321,11 +322,13 @@ struct DemoBackdrop: View {
     t.finished = []; t.making = []; closeOverlays(); if live.phase == .landed || live.phase == .pre { set(.idle) }
     withAnimation(live.spring()) { live.showToday = true }; surface(key: true); t.load()
   }
+  var opened: (id: String, profile: String, at: Date)?       // the brief that was opened in Today
   func openBrief(_ event: String, _ port: String) {
     guard event.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil, let u = URL(string: "http://127.0.0.1:\(port)/brief?event=\(event)") else { return }
     URLSession.shared.dataTask(with: u) { d, _, _ in
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
+        if !self.listener.active, let p = self.profiles.first(where: { String($0.port) == port }) { self.activate(p.name); self.opened = (b.event_id ?? "", p.name, Date()) }       // Start from this brief records into its profile
         self.closeOverlays(); self.live.brief = b; self.dismissedBriefs.remove(b.event_id ?? ""); if !self.listener.active { self.live.started = ""; self.set(.pre) }
         withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: true)
       }
@@ -477,7 +480,7 @@ struct DemoBackdrop: View {
   func afterAnswer() {
     if m.asked { live.log.append((m.question, m.answer)) }
     guard m.live || m.asked else { return }
-    let q = m.question, a = m.answer
+    let q = m.question, a = m.answer, talk = talkNo
     live.nextQ = ""; live.nextReady = false
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/next")!); req.httpMethod = "POST"; req.timeoutInterval = 60
     req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["q": q, "answer": a])
@@ -485,14 +488,24 @@ struct DemoBackdrop: View {
     URLSession.shared.dataTask(with: req) { d, _, _ in
       guard let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let nq = j["question"] as? String, !nq.isEmpty else { return }
       let srcs = (try? JSONDecoder().decode([Source].self, from: JSONSerialization.data(withJSONObject: j["sources"] ?? []))) ?? []
-      DispatchQueue.main.async { withAnimation(self.live.spring()) { self.live.nextQ = nq; self.live.nextReady = true }; self.nextAt = Date(); self.live.nextAnswer = (j["answer"] as? String) ?? ""; self.live.nextSources = srcs }
+      DispatchQueue.main.async { guard talk == self.talkNo, self.m.question == q else { return }      // another question or another meeting since then
+        self.nextGen = j["gen"] as? Int ?? -1; withAnimation(self.live.spring()) { self.live.nextQ = nq; self.live.nextReady = true }; self.nextAt = Date(); self.live.nextAnswer = (j["answer"] as? String) ?? ""; self.live.nextSources = srcs }
     }.resume()
   }
+  var nextGen = -1
   var nextAt = Date.distantPast       // an older ready answer is asked again: a source can be deleted or changed since then
   func askNext() {
     guard !live.nextQ.isEmpty else { return }
-    if live.nextReady && -nextAt.timeIntervalSinceNow < 90 { m.show(live.nextQ, live.nextAnswer, live.nextSources); let q = live.nextQ; live.nextQ = ""; m.question = q; afterAnswer() }
-    else { m.question = live.nextQ; live.nextQ = ""; m.ask() }
+    let q = live.nextQ, ready = live.nextReady && -nextAt.timeIntervalSinceNow < 90, a = live.nextAnswer, s = live.nextSources, gen = nextGen, talk = talkNo
+    live.nextQ = ""; live.nextReady = false
+    guard ready else { m.question = q; m.ask(); return }
+    // only when nothing changed in the sources since then: else ask again
+    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/health")!); req.timeoutInterval = 2
+    URLSession.shared.dataTask(with: req) { d, _, _ in
+      let now = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["gen"] as? Int
+      DispatchQueue.main.async { guard talk == self.talkNo else { return }
+        if let now, now == gen { self.m.show(q, a, s); self.m.question = q; self.afterAnswer() } else { self.m.question = q; self.m.ask() } }
+    }.resume()
   }
   func feedback(_ up: Bool) {
     let dir = (ListenConfig.load().store as NSString).expandingTildeInPath + "/feedback.jsonl"
@@ -520,8 +533,9 @@ struct DemoBackdrop: View {
       recapNo += 1; let n = recapNo
       listener.stop { [weak self] file in guard let self else { return }; self.makeRecap(file, show: n == self.recapNo) }     // the recap waits for the last words
     } else {
-      live.nextQ = ""; live.nextReady = false; live.nextAnswer = ""; live.nextSources = []
+      live.nextQ = ""; live.nextReady = false; live.nextAnswer = ""; live.nextSources = []; talkNo += 1
       closeOverlays(); listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.started = ""; shownPointers = []; live.listening = true
+      if let o = opened, o.id == live.brief?.event_id, -o.at.timeIntervalSinceNow < 15 * 60, live.profile != o.profile { let b = live.brief; activate(o.profile); live.brief = b }
       if let p = profiles.first(where: { $0.name == live.profile }) { listener.profile = p }
       set(.listening); surface(key: false); briefForNow()
       micHintDone = false; listener.onMic = { [weak self] in self?.checkMic() }

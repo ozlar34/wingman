@@ -44,10 +44,15 @@ $S/app.sh "$RUN_DIR" start --demo-phase today                                   
 $S/shot.sh "$RUN_DIR" today-1                                                        # picture, also with a locked screen
 $S/tick.sh "$RUN_DIR" tick-1 "tagging plan"                                          # mark an action as done, checked
 $S/selftest.sh                                                                       # tests these checks and the command's output
+$S/qa.sh "$RUN_DIR" qa-1                                                              # 33 questions with known answers, about 20 s
+uv run -q python tests/test_service.py                                               # service tests: no network, no model, about 5 s
+$S/app.sh "$RUN_DIR" start --feed ME.aiff OTHERS.aiff --demo-keys "hotkey,hotkey,cmd+l,x,x,x,x,x,x,x,x,cmd+l"   # a whole meeting from two sound files (make them with `say -o`), never the microphone
 ```
 
-- `keys.sh` keys: `hotkey` (⌥Space), `esc`, `return`, `tab`, `cmd+up`, `cmd+3`, `cmd+comma`, `ask=<question>` (no comma in it). First key after 3 s, then one each 1.5 s. Esc, Return and Tab go through the app's key monitor; `hotkey` calls the handler of ⌥Space. It compares the view after each key. `ask=` is refused when the question field is not open. It does not prove that macOS delivers ⌥Space or that the text field takes typed letters.
-- `--demo-phase`: `brief`, `today`, `settings`, `asked`, `landed`, `ghost`, `michint`, `listening` (picture only). It proves how a view **looks with service data**, not that the user can reach it.
+- With `--feed`, copy `~/Library/Application Support/FluidAudio/Models/parakeet-ultra` to the same place under `$RUN_DIR/home` first (`cp -Rc`), else the run downloads the speech model.
+- Never overwrite `$RUN_DIR/WingmanPanel` in place: macOS then kills it. Delete it first, or launch again.
+- `keys.sh` keys: `hotkey` (⌥Space), `esc`, `return`, `tab`, `cmd+l` (Start or Stop listening), `cmd+t` (Today), `cmd+up`, `cmd+3`, `cmd+comma`, `ask=<question>` (no comma in it). First key after 3 s, then one each 1.5 s. Esc, Return and Tab go through the app's key monitor; `hotkey` calls the handler of ⌥Space. It compares the view after each key. `ask=` is refused when the question field is not open. It does not prove that macOS delivers ⌥Space or that the text field takes typed letters.
+- `--demo-phase`: `brief`, `today`, `settings`, `asked`, `landed`, `ghost`, `michint`, `listening`, `issue` (no microphone), `recap-error`, `settings-general` (pictures only). It proves how a view **looks with service data**, not that the user can reach it.
 - Allow about 4 s for a view, 8 s for an answer.
 - Mouse clicks need an unlocked screen: `orca computer get-app-state --app pid:$(cat "$RUN_DIR/app.pid")`. No recipe has been proved with clicks yet.
 - Recipes: [`features/README.md`](features/README.md).

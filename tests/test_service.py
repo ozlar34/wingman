@@ -389,6 +389,47 @@ def it_knows_which_accounts_it_reads():
 def unplanned_call_is_not_the_next_meeting():
     p = prof(calendar={"demo_events": "x"}); _briefs(p, [("later", 20)]); now = datetime.now().astimezone(); assert S._brief_for_time(p, now) is None; assert S._brief_for_time(p, now + timedelta(minutes=15))["event_id"] == "later"; assert S._brief_for_time(p, now + timedelta(minutes=50))["event_id"] == "later"
 
+# ---------- round 5 ----------
+@test
+def account_turned_off_while_its_files_are_read():
+    p = prof({"gdrive": {}}); google(p, None); ix = index(p); old = S.Index.embed
+    def slow(self, t, query=False): S.Index.embed = old; S.disconnect(p, "google"); return old(self, t, query)
+    with source("gdrive", lambda *a: [_it("gdrive:d:0", source="drive", group="gdrive:d")]):
+        S.Index.embed = slow
+        try: ix.refresh()
+        finally: S.Index.embed = old
+    assert not ix.items, "files of the account that is off are in the answers"
+@test
+def two_meetings_forgotten_at_once():
+    p = prof(); ix = index(p); os.makedirs(p.store + "/meetings"); bad = []; real = S.os.replace
+    for n in "abcdef": open(f"{p.store}/meetings/{n}.json", "w").write("{}")
+    S.os.replace = lambda a, b: (time.sleep(.05), real(a, b))
+    def go(n):
+        try: ix.forget(n)
+        except Exception as e: bad.append(e)
+    th = [threading.Thread(target=go, args=(n,)) for n in "abcdef"]; [t.start() for t in th]; [t.join() for t in th]; S.os.replace = real
+    assert not bad and not os.listdir(p.store + "/meetings"), (bad, os.listdir(p.store + "/meetings"))
+@test
+def calendar_turned_off_takes_its_briefs():
+    p = prof(calendar={"google_oauth_file": "x"}); ix = index(p); _briefs(p, [("a", 5)]); S.disconnect(p, "calendar_google"); assert not S.latest_brief(p) and not os.listdir(p.store + "/briefs")
+@test
+def failed_channel_does_not_delete_replies():
+    ix = index(prof({"slack": {}})); full = [_it("slack:C1:1", source="slack", group="C1:1", text="Approved"), _it("slack:C1:1:1", source="slack", group="C1:1", text="Withdrawn")]
+    with source("slack", lambda *a: full): ix.refresh()
+    with source("slack", lambda *a: [_it("slack:C1:1", source="slack", group="C1:1", text="Approved", part=True)]): ix.refresh()
+    assert len(ix.items) == 2, [x["text"] for x in ix.items]
+@test
+def unplanned_recording_has_no_meeting_name_in_the_search():
+    p = prof({"wingman_live": {}}, calendar={"demo_events": "x"}); _briefs(p, [("later", 20)]); os.makedirs(p.store + "/live"); open(f"{p.store}/live/{datetime.now():%Y-%m-%d_%H%M%S}.jsonl", "w").write('{"speaker": "me", "text": "hello there"}\n')
+    ix = index(p); ix.refresh(); assert ix.items and "later" not in ix.items[0]["title"], ix.items[0]["title"]
+@test
+def before_last_week_stays_before():
+    ix = index(prof()); t = date.today(); add(ix, [{"id": "a", "title": "new", "date": (t - timedelta(days=2)).isoformat()}, {"id": "b", "title": "old", "date": (t - timedelta(days=30)).isoformat()}])
+    parse_as(intent="list", sources=[], search="", people=[], after=None, before=(t - timedelta(days=15)).isoformat()); assert [x["title"] for x in S.retrieve(ix, "List decisions made before last week")[1]] == ["old"]
+@test
+def newest_mail_of_a_long_thread_is_kept():
+    t = S.mail_text([f"Ana: mail {k} " + "word " * 280 for k in range(9)] + ["Ana: it is cancelled"], 14); assert t.startswith("Ana: it is cancelled") and "older mails" in t and len(t) < 7000
+
 @contextlib.contextmanager
 def server(p, ix=None):
     """The real server of `serve`, on a free port, without its loops."""

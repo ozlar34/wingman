@@ -255,11 +255,12 @@ struct IslandView: View {
     return (p[0], p.count == 2 ? p[1].trimmingCharacters(in: .whitespacesAndNewlines) : "")
   }
 
-  /// The six cards beside the answer: the sources that the answer names, [S7] too, come before the others.
+  /// The cards (6, or 9 in the high window) beside the answer: the sources that the answer names, [S7] too, come before the others.
   var cards: [(Int, Source)] {
-    let all = Array(m.sources.enumerated()).map { ($0.offset, $0.element) }; if m.busy || all.count <= 6 { return Array(all.prefix(6)) }
+    let n = sheetH > 330 ? 9 : 6
+    let all = Array(m.sources.enumerated()).map { ($0.offset, $0.element) }; if m.busy || all.count <= n { return Array(all.prefix(n)) }
     let named = all.filter { m.answer.contains("S\($0.0 + 1)]") || m.answer.contains("S\($0.0 + 1),") }, rest = all.filter { x in !named.contains { $0.0 == x.0 } }
-    return (named + rest).prefix(6).sorted { $0.0 < $1.0 }
+    return (named + rest).prefix(n).sorted { $0.0 < $1.0 }
   }
   /// A long answer gets a higher window. What is still below the edge fades out, so it is clear that you can scroll.
   var sheetH: CGFloat { m.answer.count > 420 ? 500 : 330 }
@@ -320,7 +321,7 @@ struct IslandView: View {
       .padding(.horizontal, 16).padding(.vertical, 14).frame(width: 500, height: sheetH, alignment: .topLeading)
       .background(BG_PANE).clipShape(RoundedRectangle(cornerRadius: 11))
     }
-    .padding(12).frame(width: 780, height: 354)
+    .padding(12).frame(width: 780, height: sheetH + 24)
     .background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET))
     .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.08)))
     .onChange(of: m.question) { _ in vote = 0 }
