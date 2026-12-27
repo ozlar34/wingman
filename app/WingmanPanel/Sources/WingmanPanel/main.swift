@@ -75,7 +75,7 @@ struct DemoBackdrop: View {
   }
 }
 
-@MainActor final class App: NSObject, NSApplicationDelegate {
+@MainActor final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let m = Model(); let live = Live(); let settings = SettingsModel(); let ctx = ContextModel(); let conns = ConnectionsModel(); var panel: KeyPanel!; var hk: EventHotKeyRef?; var hotkeyLabel = "none"
   var statusItem: NSStatusItem!
   let healthItem = NSMenuItem(title: "Ask service: checking…", action: nil, keyEquivalent: "")
@@ -157,6 +157,7 @@ struct DemoBackdrop: View {
     case kVK_Escape: if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; if live.phase == .pre { set(.idle); hideIfIdle() }; return nil }; close(); return nil
     case kVK_Return where live.showBrief: withAnimation(live.spring()) { live.showBrief = false }; if !listener.running { toggleListen() }; return nil
     case kVK_Tab where !live.nextQ.isEmpty && sheetOpen: askNext(); return nil
+    case kVK_ANSI_Comma where cmd: closeOverlays(); settings.startTab = "general"; menuSettings(); return nil
     case kVK_ANSI_1 where cmd && answerOpen: m.depth = "brief"; m.ask(); return nil
     case kVK_ANSI_2 where cmd && answerOpen: m.depth = "say"; m.ask(); return nil
     case kVK_ANSI_3 where cmd && answerOpen, kVK_ANSI_D where cmd && answerOpen: m.depth = "deep"; m.ask(); return nil
@@ -260,6 +261,8 @@ struct DemoBackdrop: View {
   }
 
   // ----- wingman:// links (desktop widget): brief, recap, copy, today -----
+  // A menu bar manager (Thaw, Ice, Bartender) can hide the icon: opening Wingman again (Spotlight, Finder) or ⌘, in the panel shows Settings.
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool { settings.startTab = "general"; menuSettings(); return false }
   func application(_ application: NSApplication, open urls: [URL]) { for u in urls { handle(u) } }
   func handle(_ u: URL) {
     guard u.scheme == "wingman" else { return }
@@ -431,7 +434,7 @@ struct DemoBackdrop: View {
   // Bluetooth headset as microphone: advise once per meeting, never block.
   var micHintDone = false
   func checkMic() {
-    guard !micHintDone, !listener.useBuiltIn, !prefs.bool(forKey: "noMicHint") else { return }
+    guard !micHintDone, !listener.useBuiltIn, Mic.choice.isEmpty, !prefs.bool(forKey: "noMicHint") else { return }
     live.micCanSwitch = Mic.builtIn() != nil; live.micHint = Mic.bluetoothName() ?? ""
   }
   @objc func toggleListen() {
@@ -457,7 +460,7 @@ struct DemoBackdrop: View {
   // dev: press keys through the real handlers, also on a locked screen. "hotkey,esc,hotkey,ask=When is the read-out?"
   func demoKeys(_ list: String) {
     guard Listener.blocked else { print("--demo-keys needs WINGMAN_NO_LISTEN=1"); fflush(stdout); return }
-    let codes = ["esc": kVK_Escape, "return": kVK_Return, "tab": kVK_Tab, "cmd+up": kVK_UpArrow, "cmd+3": kVK_ANSI_3]
+    let codes = ["esc": kVK_Escape, "return": kVK_Return, "tab": kVK_Tab, "cmd+up": kVK_UpArrow, "cmd+3": kVK_ANSI_3, "cmd+comma": kVK_ANSI_Comma]
     for (n, k) in list.components(separatedBy: ",").enumerated() {
       DispatchQueue.main.asyncAfter(deadline: .now() + 3 + 1.5 * Double(n)) {
         if k == "hotkey" { self.hotkey() } else if k.hasPrefix("ask=") {
@@ -530,7 +533,7 @@ struct DemoBackdrop: View {
   }
 
   // ----- menu -----
-  let screenMenu = NSMenu(); let listenModeMenu = NSMenu(); let profileMenu = NSMenu()
+  let screenMenu = NSMenu(); let micMenu = NSMenu(); let listenModeMenu = NSMenu(); let profileMenu = NSMenu()
   func rebuildProfileMenu() {
     profileMenu.removeAllItems()
     for (k, t) in [("auto", "Auto (from the calendar)")] + profiles.map({ ($0.name, $0.name.capitalized) }) {
@@ -561,6 +564,7 @@ struct DemoBackdrop: View {
     listener.onLevel = { [weak self] v in DispatchQueue.main.async { self?.live.level = v } }
     listener.onSpeechStart = { [weak self] sp in DispatchQueue.main.async { self?.onSpeechStart(sp) } }
     menu.addItem(.separator()); menu.addItem(listenItem); menu.addItem(listenStatus)
+    let mm = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: ""); mm.submenu = micMenu; micMenu.delegate = self; menu.addItem(mm); settings.onMic = { [weak self] in self?.listener.micChosen() }
     let lm = NSMenuItem(title: "When a meeting starts", action: nil, keyEquivalent: ""); lm.submenu = listenModeMenu; rebuildListenMode(); menu.addItem(lm)
     if profiles.count > 1 { let pm = NSMenuItem(title: "Profile", action: nil, keyEquivalent: ""); pm.submenu = profileMenu; rebuildProfileMenu(); menu.addItem(pm) }
     menu.addItem(.separator()); menu.addItem(healthItem); attentionItem.target = self; menu.addItem(attentionItem)
@@ -574,6 +578,15 @@ struct DemoBackdrop: View {
     statusItem.menu = menu
     Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in MainActor.assumeIsolated { self.refreshHealth() } }; refreshHealth()
   }
+  func menuNeedsUpdate(_ menu: NSMenu) {     // microphones come and go: read them when the menu opens
+    guard menu === micMenu else { return }
+    micMenu.removeAllItems()
+    var l = [("", "Same as the Mac (\(Mic.defaultName()))")] + Mic.inputs().map { ($0.uid, $0.name) }
+    if !l.contains(where: { $0.0 == Mic.choice }) { l.append((Mic.choice, (prefs.string(forKey: "micName") ?? "Microphone") + " (not connected)")) }
+    for (uid, title) in l {
+      let it = NSMenuItem(title: title, action: #selector(pickMic(_:)), keyEquivalent: ""); it.target = self; it.representedObject = uid; it.state = uid == Mic.choice ? .on : .off; micMenu.addItem(it) }
+  }
+  @objc func pickMic(_ s: NSMenuItem) { settings.pickMic(s.representedObject as? String ?? "") }
   func rebuildScreenMenu() {
     screenMenu.removeAllItems()
     for (key, title) in [("mouse", "Follow mouse")] + NSScreen.screens.map({ ($0.localizedName, $0.localizedName) }) {

@@ -46,7 +46,7 @@ $S/tick.sh "$RUN_DIR" tick-1 "tagging plan"                                     
 $S/selftest.sh                                                                       # tests these checks and the command's output
 ```
 
-- `keys.sh` keys: `hotkey` (⌥Space), `esc`, `return`, `tab`, `cmd+up`, `cmd+3`, `ask=<question>` (no comma in it). First key after 3 s, then one each 1.5 s. Esc, Return and Tab go through the app's key monitor; `hotkey` calls the handler of ⌥Space. It compares the view after each key. `ask=` is refused when the question field is not open. It does not prove that macOS delivers ⌥Space or that the text field takes typed letters.
+- `keys.sh` keys: `hotkey` (⌥Space), `esc`, `return`, `tab`, `cmd+up`, `cmd+3`, `cmd+comma`, `ask=<question>` (no comma in it). First key after 3 s, then one each 1.5 s. Esc, Return and Tab go through the app's key monitor; `hotkey` calls the handler of ⌥Space. It compares the view after each key. `ask=` is refused when the question field is not open. It does not prove that macOS delivers ⌥Space or that the text field takes typed letters.
 - `--demo-phase`: `brief`, `today`, `settings`, `asked`, `landed`, `ghost`, `michint`, `listening` (picture only). It proves how a view **looks with service data**, not that the user can reach it.
 - Allow about 4 s for a view, 8 s for an answer.
 - Mouse clicks need an unlocked screen: `orca computer get-app-state --app pid:$(cat "$RUN_DIR/app.pid")`. No recipe has been proved with clicks yet.

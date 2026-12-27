@@ -8,10 +8,18 @@ import AppKit
   @Published var showPill = prefs.object(forKey: "showBriefPill") as? Bool ?? true
   @Published var speech = SpeechModel.choice.rawValue
   @Published var speechNote = ""
+  @Published var mics: [(uid: String, name: String)] = []
+  @Published var mic = Mic.choice
+  @Published var names = MeetSpeakers.trusted(prompt: false)
+  var onMic: () -> Void = {}
+  func pickMic(_ uid: String) { mic = uid; Mic.choice = uid; onMic(); saved = "saved" }
+  var micLabel: String { mic.isEmpty ? "Same as the Mac" : mics.first { $0.uid == mic }?.name ?? (prefs.string(forKey: "micName") ?? "Microphone") }
+  var micNote: String { mic.isEmpty ? "Now: \(Mic.defaultName())" : mics.contains { $0.uid == mic } ? "Only for Wingman. Your Mac and your calls keep their own" : "Not connected. Wingman uses \(Mic.defaultName())" }
   @Published var saved = ""
   var startTab = "connections"
   var port = ProcessInfo.processInfo.environment["WINGMAN_PORT"] ?? "8787"
   func load() {
+    mics = Mic.inputs(); mic = Mic.choice; names = MeetSpeakers.trusted(prompt: false)
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)/settings")!) { d, _, _ in
       guard let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
       DispatchQueue.main.async {
@@ -66,6 +74,18 @@ struct SettingsView: View {
       Seg(options: [("connections", "Connections"), ("general", "General"), ("glossary", "Glossary")], value: $tab).padding(.top, 10)
       if tab == "connections" { ScrollView { ConnectionsView(c: conn, profiles: profiles) }.frame(maxHeight: 470) }
       if tab == "general" {
+      ScrollView { VStack(alignment: .leading, spacing: 0) {
+      header("When a meeting starts")
+      row("Listening", "Ask = a pill you confirm with ⌥Space") { Seg(options: [("ask", "Ask me"), ("always", "Always"), ("never", "Never")], value: $s.listenMode) }
+      row("Microphone", s.micNote) {
+        Menu { Button("Same as the Mac") { s.pickMic("") }; Divider(); ForEach(s.mics, id: \.uid) { d in Button(d.name) { s.pickMic(d.uid) } } } label: {
+          Text(s.micLabel).font(.system(size: 12, weight: .medium)).foregroundColor(C1) }
+          .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 10).padding(.vertical, 5).background(BG_WELL).clipShape(RoundedRectangle(cornerRadius: 9)) }
+      row("Speaker names", s.names ? "Allowed. Wingman reads who is speaking in the call window" : "Optional. macOS calls this Accessibility") {
+        if s.names { Text("On").font(.system(size: 12, weight: .medium)).foregroundColor(C3) }
+        else { Button(action: { _ = MeetSpeakers.trusted(prompt: true) }) { Text("Allow").font(.system(size: 12, weight: .medium)).foregroundColor(C1).padding(.horizontal, 10).padding(.vertical, 5).background(BG_ACTIVE).clipShape(RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain).focusable(false) } }
+      row("Speech model", !s.speechNote.isEmpty ? s.speechNote : s.speech == "nano" ? "Fewer mistakes. Does not use your word list" : "Fastest. Uses your word list") {
+        Seg(options: [("parakeet", "Parakeet"), ("nano", "Nano")], value: $s.speech) }
       header("Before meetings")
       row("Morning batch", "Build briefs for all of today's meetings") { Seg(options: [("Off", "Off"), ("07:30", "07:30"), ("08:00", "08:00"), ("09:00", "09:00")], value: $s.batch) }
       row("Upcoming meetings", "Widget and day view") {
@@ -76,10 +96,7 @@ struct SettingsView: View {
       row("Brief only for meetings with at least") {
         Seg(options: [("1", "1"), ("2", "2"), ("3", "3 people")], value: Binding(get: { String(s.minPeople) }, set: { s.minPeople = Int($0) ?? 2 })) }
       row("Show the pill when a brief is ready") { Toggle("", isOn: $s.showPill).toggleStyle(.switch).labelsHidden().controlSize(.small).tint(LIVE) }
-      header("When a meeting starts")
-      row("Listening", "Ask = a pill you confirm with ⌥Space") { Seg(options: [("ask", "Ask me"), ("always", "Always"), ("never", "Never")], value: $s.listenMode) }
-      row("Speech model", !s.speechNote.isEmpty ? s.speechNote : s.speech == "nano" ? "Fewer mistakes. Does not use your word list" : "Fastest. Uses your word list") {
-        Seg(options: [("parakeet", "Parakeet"), ("nano", "Nano")], value: $s.speech) }
+      } }.frame(maxHeight: 520)
       }
       if tab == "glossary" {
       header("Glossary · your shorthand")

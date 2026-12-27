@@ -158,6 +158,7 @@ final class SystemTap {
     if let b = onOutput { var a = Self.address(kAudioHardwarePropertyDefaultOutputDevice); AudioObjectRemovePropertyListenerBlock(Self.system, &a, .main, b); onOutput = nil }
     onBuffer = nil; close()
   }
+  func restart() { guard onBuffer != nil else { return }; close(); reopen() }
   // Right after a change the new device is often not ready: try again.
   private func reopen(_ tries: Int = 5) {
     guard onBuffer != nil, procID == nil || Self.outputUID() != clockUID else { return }
@@ -226,8 +227,8 @@ final class SystemTap {
 }
 
 @MainActor final class Listener {
-  let tr = Transcriber(); var engine = AVAudioEngine(); let tap = SystemTap()
-  let micConv = Converter16k(); let sysConv = Converter16k()
+  let tr = Transcriber(); let tap = SystemTap()
+  let sysConv = Converter16k()
   var me: Segmenter?; var others: Segmenter?; var out: FileHandle?; var outPath = ""
   var running = false; var status = "idle"; var recentOthers: [(Date, Set<String>)] = []
   var onStatus: ((String) -> Void)?
@@ -242,7 +243,6 @@ final class SystemTap {
     guard Date().timeIntervalSince(lastLevel) > 0.08 else { return }; lastLevel = Date()
     onLevel?(min(1, max(lvMe, lvOthers) * 9))
   }
-  private var cfgObserver: NSObjectProtocol?
 
   private var asrName = ""     // saved with each line, so a meeting shows which model heard it
   var profile: ProfileRef?
@@ -265,28 +265,51 @@ final class SystemTap {
     others = Segmenter(speaker: "others", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l) } }
     me?.onStart = { [weak self] in DispatchQueue.main.async { self?.onSpeechStart?("me") } }
     do { try startMic() } catch { set("mic failed: \(error.localizedDescription)") }
-    do { try tap.start { [weak self] b in guard let self else { return }; let s = self.sysConv.convert(b); self.others?.feed(s); let v = self.rms(s); DispatchQueue.main.async { self.level("others", v) } } }
+    do { try tap.start { [weak self] b in guard let self else { return }; let s = self.sysConv.convert(b); self.others?.feed(s); let v = self.rms(s); DispatchQueue.main.async { self.sysAt = Date(); self.level("others", v) } } }
     catch { set("system audio failed: \(error.localizedDescription)") }
-    if MeetSpeakers.trusted(prompt: true) { meet.start() }   // speaker names from Google Meet (needs Accessibility permission)
+    // Speaker names from Google Meet need the Accessibility permission. Ask once, not at every meeting; later: Settings, Speaker names.
+    if MeetSpeakers.trusted(prompt: !prefs.bool(forKey: "axAsked")) { meet.start() }
+    prefs.set(true, forKey: "axAsked")
     let used = await tr.model, note = await tr.note; asrName = used.rawValue
-    running = true; set("listening · " + (note.isEmpty ? used.label : note)); onMic?()
+    running = true; startGuard(); set("listening · " + (note.isEmpty ? used.label : note)); onMic?()
   }
   func startMic() throws {
     if Self.blocked { return }
-    macMic?.stop(); macMic = nil; engine.stop(); engine = AVAudioEngine()
-    if let o = cfgObserver { NotificationCenter.default.removeObserver(o); cfgObserver = nil }
-    if useBuiltIn {   // only Wingman; the Mac's own setting stays
-      let mic = MacMicrophone(); try mic.start { [weak self] s in self?.heard(s) }; macMic = mic; return
-    }
-    let input = engine.inputNode; let fmt = input.outputFormat(forBus: 0)
-    input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] b, _ in guard let self else { return }; self.heard(self.micConv.convert(b)) }
-    // AirPods / laptop mic / headset switch -> rebuild the mic path
-    cfgObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated { self?.restartMic() }
-    }
-    try engine.start()
+    macMic?.stop(); macMic = nil; watchDefaultMic()
+    // Not AVAudioEngine: it ends the whole app ("format mismatch") when AirPods change their mode while its tap is being made.
+    // Only Wingman uses a chosen microphone; the Mac's own setting stays. Not connected: the Mac's microphone listens.
+    let all = Mic.inputs().map(\.uid)
+    let uid = useBuiltIn ? Mic.builtIn().map(Mic.uid) ?? "" : all.contains(Mic.choice) ? Mic.choice : Mic.defaultUID()
+    let mic = MacMicrophone(); try mic.start(uid) { [weak self] s in self?.heard(s) }; macMic = mic
   }
-  private func heard(_ s: [Float]) { me?.feed(s); let v = rms(s); DispatchQueue.main.async { self.level("me", v) } }
+  // AirPods, headset or another microphone becomes the Mac's microphone: go with it (0.5 s later: right after the change it is often not ready).
+  private var onDefaultMic: AudioObjectPropertyListenerBlock?, micChange = 0
+  private static var defaultMic = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+  private func watchDefaultMic() {
+    guard onDefaultMic == nil else { return }
+    let b: AudioObjectPropertyListenerBlock = { [weak self] _, _ in MainActor.assumeIsolated {
+      guard let self else { return }; self.micChange += 1; let n = self.micChange
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in guard let self, self.running, n == self.micChange, !self.useBuiltIn else { return }; self.restartMic() }
+    } }
+    if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.defaultMic, .main, b) == noErr { onDefaultMic = b }     // stays for the life of the app; does nothing when not listening
+  }
+  private func heard(_ s: [Float]) { me?.feed(s); let v = rms(s); DispatchQueue.main.async { self.micAt = Date(); self.level("me", v) } }
+  func micChosen() { useBuiltIn = false; if running { restartMic() } }
+  // A device change can end the sound without any message (AirPods go to call mode: same device, dead capture). So look whether
+  // sound data still arrives and build the capture again if not. Waits longer after each try, up to 10 s: a silent Mac may send nothing.
+  private var micAt = Date(), sysAt = Date(), micTry = Date(), sysTry = Date(), micWait = 4.0, sysWait = 2.0, guardTimer: Timer?
+  private func startGuard() {
+    micAt = Date(); sysAt = Date(); micTry = Date(); sysTry = Date(); micWait = 4; sysWait = 2
+    guardTimer?.invalidate(); guardTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkSound() } }
+  }
+  private func checkSound() {
+    guard running else { return }
+    let now = Date()
+    if micAt > micTry { micWait = 4 }; if sysAt > sysTry { sysWait = 2 }
+    if now.timeIntervalSince(max(micAt, micTry)) > micWait { micTry = now; micWait = min(10, micWait * 2); log("no microphone data: restart"); restartMic() }
+    if now.timeIntervalSince(max(sysAt, sysTry)) > sysWait { sysTry = now; sysWait = min(10, sysWait * 2); log("no system audio data: restart"); tap.restart() }
+  }
+  private func log(_ s: String) { FileHandle.standardError.write("\(ISO8601DateFormatter().string(from: Date())) \(s)\n".data(using: .utf8)!) }
   // Right after a device change the new device is often not ready: try again instead of going on without a microphone.
   private func restartMic(_ tries: Int = 5) {
     guard running else { return }
@@ -303,8 +326,8 @@ final class SystemTap {
     do { try startMic(); set("listening · Mac microphone") } catch { useBuiltIn = false; restartMic() }
   }
   func stop() {
-    if let o = cfgObserver { NotificationCenter.default.removeObserver(o); cfgObserver = nil }   // else a device change turns the mic on again after Stop
-    macMic?.stop(); macMic = nil; engine.stop(); tap.stop(); meet.stop(); running = false; out?.closeFile(); out = nil; set("stopped · \(outPath)")
+    guardTimer?.invalidate(); guardTimer = nil
+    macMic?.stop(); macMic = nil; tap.stop(); meet.stop(); running = false; out?.closeFile(); out = nil; set("stopped · \(outPath)")
   }
   private func set(_ s: String) { status = s; onStatus?(s) }
   private func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 }) }

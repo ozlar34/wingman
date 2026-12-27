@@ -22,26 +22,36 @@ enum Mic {
     let n = name(id); return n.contains("AirPods") ? "AirPods" : (n.isEmpty ? "Headset" : n)
   }
   /// The microphone in this Mac (a Mac mini or Mac Studio has none).
-  static func builtIn() -> AudioObjectID? {
+  static func builtIn() -> AudioObjectID? { all().first { transport($0) == kAudioDeviceTransportTypeBuiltIn && hasInput($0) } }
+  /// Every microphone that the user can choose. Hidden helper devices of macOS ("CADefaultDeviceAggregate…") are left out.
+  static func inputs() -> [(uid: String, name: String)] {
+    all().filter { hasInput($0) && transport($0) != kAudioDeviceTransportTypeAggregate }.map { (uid($0), name($0)) }.filter { !$0.uid.isEmpty && !$0.name.isEmpty }
+  }
+  static func defaultID() -> AudioObjectID { get(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, AudioObjectID(0)) ?? 0 }
+  static func defaultName() -> String { let n = defaultID() == 0 ? "" : name(defaultID()); return n.isEmpty ? "no microphone" : n }
+  static func defaultUID() -> String { defaultID() == 0 ? "" : uid(defaultID()) }
+  /// The microphone chosen in Settings; "" = the one that the Mac uses.
+  static var choice: String { get { prefs.string(forKey: "micUID") ?? "" } set { prefs.set(newValue, forKey: "micUID"); prefs.set(inputs().first { $0.uid == newValue }?.name ?? "", forKey: "micName") } }
+  static func all() -> [AudioObjectID] {
     var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain); var z: UInt32 = 0
     let sys = AudioObjectID(kAudioObjectSystemObject)
-    guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &z) == noErr, z > 0 else { return nil }
+    guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &z) == noErr, z > 0 else { return [] }
     var ids = [AudioObjectID](repeating: 0, count: Int(z) / MemoryLayout<AudioObjectID>.size)
-    guard AudioObjectGetPropertyData(sys, &a, 0, nil, &z, &ids) == noErr else { return nil }
-    return ids.first { transport($0) == kAudioDeviceTransportTypeBuiltIn && hasInput($0) }
+    guard AudioObjectGetPropertyData(sys, &a, 0, nil, &z, &ids) == noErr else { return [] }
+    return ids
   }
 }
 
-/// Records from this Mac's own microphone while the default input stays as it is. AVAudioEngine cannot do this reliably:
-/// a device other than the default makes it report a configuration change again and again.
+/// Records from one microphone (this Mac's own, or the one chosen in Settings) while the default input stays as it is. The sound always arrives
+/// as 16 kHz mono, also when the device changes its own format.
 final class MacMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
   private let session = AVCaptureSession(); private let q = DispatchQueue(label: "wingman.macmic"); private var onSamples: (([Float]) -> Void)?
-  func start(_ onSamples: @escaping ([Float]) -> Void) throws {
-    guard let id = Mic.builtIn(), let dev = AVCaptureDevice(uniqueID: Mic.uid(id)) else { throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "no Mac microphone"]) }
+  func start(_ uid: String, _ onSamples: @escaping ([Float]) -> Void) throws {
+    guard let dev = AVCaptureDevice(uniqueID: uid) else { throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "this microphone is not connected"]) }
     let input = try AVCaptureDeviceInput(device: dev), out = AVCaptureAudioDataOutput()
     out.audioSettings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
     out.setSampleBufferDelegate(self, queue: q)
-    guard session.canAddInput(input), session.canAddOutput(out) else { throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "Mac microphone is not available"]) }
+    guard session.canAddInput(input), session.canAddOutput(out) else { throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "this microphone is not available"]) }
     session.addInput(input); session.addOutput(out)
     q.async { self.onSamples = onSamples; self.session.startRunning() }
   }
