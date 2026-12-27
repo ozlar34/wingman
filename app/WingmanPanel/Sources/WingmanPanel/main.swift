@@ -278,9 +278,11 @@ struct DemoBackdrop: View {
     routeProfile { self.refreshMeetingActive() }
   }
   func refreshMeetingActive() {
+    let port = m.port
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(m.port)/now")!) { d, _, _ in
       let j = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
       DispatchQueue.main.async {
+        guard port == self.m.port else { return }      // the reply of another profile
         self.meetingSize = j["attendees"] as? Int ?? 0
         guard let id = j["id"] as? String, let title = j["title"] as? String, let st = (j["start"] as? String).flatMap(parseISO),
               self.meetingSize >= 2, !self.listener.active, self.listenMode != "never", !self.promptedFor.contains(id) else { return }
@@ -649,7 +651,7 @@ struct DemoBackdrop: View {
       let it = NSMenuItem(title: t, action: #selector(pickListenMode(_:)), keyEquivalent: ""); it.target = self; it.representedObject = k
       it.state = k == listenMode ? .on : .off; listenModeMenu.addItem(it) }
   }
-  @objc func pickListenMode(_ s: NSMenuItem) { prefs.set(s.representedObject as? String, forKey: "listenMode"); rebuildListenMode() }
+  @objc func pickListenMode(_ s: NSMenuItem) { prefs.set(s.representedObject as? String, forKey: "listenMode"); settings.listenMode = listenMode; rebuildListenMode() }
   func setupStatusItem() {
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     if let b = statusItem.button {

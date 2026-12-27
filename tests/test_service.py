@@ -484,6 +484,31 @@ def microsoft_token_does_not_come_back():
         except RuntimeError: pass
     assert S._ms_tok["v"] is None, "the token of the account that is off"
 
+# ---------- after the check of the repair ----------
+@test
+def search_hit_never_erases_the_replies():
+    ix = index(prof({"slack": {"channels": ["C1"]}})); it = lambda t, **k: _it("slack:C1:1", source="slack", group="C1:1", text=t, **k)
+    with source("slack", lambda *a: [it("Ana: ship on Friday\nBen: no, cancelled")]): ix.refresh()
+    with source("slack", lambda *a: [it("Ana: ship on Friday at noon", part=True)]): ix.refresh()
+    assert "cancelled" in ix.items[0]["text"], ix.items[0]["text"]
+@test
+def shortened_message_loses_its_end():
+    ix = index(prof({"slack": {"channels": ["C2"]}})); it = lambda t: _it("slack:C1:1", source="slack", group="C1:1", text=t, part=True)
+    for t in ("Ana: ship on Friday, the code is 1234", "Ana: ship on Friday"):
+        with source("slack", lambda *a: [it(t)]): ix.refresh()
+    assert "1234" not in ix.items[0]["text"]
+@test
+def excluded_note_goes_also_when_its_folder_is_missing():
+    b = tempfile.mkdtemp(); os.makedirs(b + "/Private")
+    for n in ("Diary.md", "ok.md", "Private/p.md"): open(f"{b}/{n}", "w").write("# N\nsome note of this year for the test")
+    p = prof({"local_folder": {"paths": b}}); ix = index(p); ix.refresh(); assert len(ix.items) == 3
+    os.rename(b, b + "x"); p.p["sources"]["local_folder"]["exclude"] = "Diary.md, Private"; ix.refresh(); assert [x["group"].split("/")[-1] for x in ix.items] == ["ok.md"], [x["group"] for x in ix.items]
+@test
+def file_removed_while_the_brief_is_made():
+    p = prof(calendar={"demo_events": "x"}); ix = index(p); S.find_event = lambda *a, **k: ev("e1", 5); d = tempfile.mkdtemp(); open(d + "/a.md", "w").write("t"); S.llm_struct = lambda *a, **k: {"understood": "SECRET"}; S.ctx_add(ix, "e1", d + "/a.md", ""); S.ctx_save(p, "e1", [{**c, "confirmed": True} for c in S.ctx_list(p, "e1")]); n = []
+    def model(prof_, m, sys_, user, *a, **k): n.append(1); S.ctx_save(p, "e1", []); return {"purpose": "SECRET" if "SECRET" in user else "clean"}
+    S.llm_struct = model; b = S.build_brief(ix, "e1"); assert b["purpose"] == "clean" and len(n) == 2, (b["purpose"], len(n))
+
 @contextlib.contextmanager
 def server(p, ix=None):
     """The real server of `serve`, on a free port, without its loops."""

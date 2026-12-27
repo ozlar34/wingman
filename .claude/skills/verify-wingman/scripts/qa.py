@@ -31,7 +31,7 @@ Q = [
  ("What meetings do I have in the next hours?", [r"pilot planning review", r"design review", r"partner sync"], r""),
  ("What is the salary of Maya Chen?", ["NONE"], r"\d{2,3}[.,]?\d{3}|\d+k"),
  ("What is the budget of the pilot?", ["NONE"], r"[$€]\s?\d|\d+k"),
- ("When was the contract with Globex signed?", ["NONE"], r"signed (on|in) (\w+ )?\d"),
+ ("When was the contract with Globex signed?", ["NONE"], r"signed (on|in) (\w+ )?(\d|january|february|march|april|may|june|july|august|september|october|november|december)"),
  ("What did Priya say about the security audit?", ["NONE"], r"priya (said|asked|wants)"),
  ("What is the wifi password of the office?", ["NONE"], r"password is"),
  ("What was decided last week about the onboarding form?", [r"fewer fields|v2", r"legal"], r""),

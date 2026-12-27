@@ -653,12 +653,11 @@ class Index:
             self.status["errors"].pop(name, None)
             have = dict(self.db.execute("select id, hash from items where id like ?", ("live:%",))) if name == "wingman_live" else \
                    dict(self.db.execute("select id, hash from items where source in (?,?)", ({"granola_archive": "meeting", "gdrive": "drive", "onedrive": "drive", "outlook_mail": "email", "imap": "email", "teams_chat": "chat", "local_folder": "notes"}.get(name, name), name)))
-            def longer(it):         # one message from the Slack search never replaces the stored thread that starts with it; an edited message does replace the old one
-                t = self.db.execute("select text from items where id = ?", (it["id"],)).fetchone(); return bool(t and t[0].startswith(it["text"]))
+            full = {f"slack:{c}" for c in cfg.get("channels", [])} if name == "slack" else set()          # these channels are read complete: one message from the search never replaces a thread of them
             new = []; gone = []; off = self.forgotten(); items = [x for x in items if x["group"] not in off]
             for it in {x["id"]: x for x in items}.values():
                 h = hashlib.sha1((it["head"] + it["text"]).encode()).hexdigest()
-                if have.get(it["id"]) != h and not (it.get("part") and longer(it)): new.append((it, h))
+                if have.get(it["id"]) != h and not (it.get("part") and it["id"].rsplit(":", 1)[0] in full): new.append((it, h))
             if new:
                 try: E = self.embed([f'{it["head"]}\n{it["text"]}' for it, _ in new])
                 except Exception as e: self.status["errors"][name] = f"cannot prepare the text for the search: {type(e).__name__}: {e}"[:300]; continue
@@ -696,7 +695,10 @@ class Index:
         gone = []; have = self.db.execute("select id, grp from items where source='notes'").fetchall()
         for root in [os.path.expanduser(p.strip()).rstrip("/") for p in str(cfg.get("paths", "")).split(",") if p.strip()]:
             try: there = {f"local:{p}" for p in local_files({**cfg, "paths": root})}
-            except Exception: continue
+            except Exception:          # the folder is missing: its notes stay, but not the ones that are excluded now
+                skip = {x.strip().strip("/") for x in str(cfg.get("exclude", "")).split(",") if x.strip()}
+                def out(g): ps = g[len(f"local:{root}/"):].split("/"); return any(x in skip for x in ps) or any("/".join(ps[:k]) in skip for k in range(1, len(ps) + 1))
+                gone += [(i, g) for i, g in have if g.startswith(f"local:{root}/") and out(g)]; continue
             gone += [(i, g) for i, g in have if g.startswith(f"local:{root}/") and g not in there]
         if gone:
             self.drop_briefs({g for _, g in gone})
@@ -1236,7 +1238,7 @@ def build_brief(ix, event_id=None, model=None):
     prev_txt = [x for x in items if x["source"] == "meeting" and x["group"] in {p["group"] for p in prev} and ":s" in x["id"]][:8]
     ctx = "\n\n".join(parts + ["## SLACK\n" + "\n".join(f"[{x['date']}] {x['text'][:4000]}" for x in hits),
                                "## LAST MEETINGS WITH THESE PEOPLE\n" + "\n".join(f"[{x['date']} {x['title']}] {x['text'][:2500]}" for x in prev_txt)])
-    pc = ctx_block(prof, ev["id"])
+    files = json.dumps(ctx_list(prof, ev["id"]), sort_keys=True); pc = ctx_block(prof, ev["id"])
     user_msg = (pc + "\n\n" if pc else "") + f"MEETING: {title}\nSTART: {start}\nATTENDEES ({len(att)}): {', '.join(att[:20])}\nDESCRIPTION: {(ev.get('description') or '')[:1500]}\n\n{ctx[:40000]}"
     b = None
     for attempt in range(3):          # transient network errors (Wi-Fi after wake, sleep mid-call): retry with a short wait
@@ -1246,10 +1248,11 @@ def build_brief(ix, event_id=None, model=None):
         except Exception as e: b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; break
     b["context"] = [{"file": c["file"], "note": c["note"], "understood": c["understood"], "confirmed": c["confirmed"]} for c in ctx_list(prof, ev["id"])]
     b.update({"event_id": ev["id"], "title": title, "start": start, "end": ev.get("end", {}).get("dateTime"), "attendees": len(att), "docs": doc_ids, "gaps": gaps, "read": {"docs": n_docs, "slack": len(hits), "meetings": len(prev)}, "used": sorted({x["group"] for x in hits + prev_txt}), "built_at": datetime.now(timezone.utc).isoformat()})
-    if not prof.p.get("calendar"): return None          # turned off while the brief was made
     with ix.writing:            # Forget and turning off wait until the file is there, and then delete it
+        if not prof.p.get("calendar"): return None          # turned off while the brief was made
+        dr = (prof.p.get("sources") or {}).get("gdrive")
         now = {g for g, in ix.db.execute("select distinct grp from items")}
-        stale = bool(set(b["used"]) - now or (tok and n_docs and not _cfg_for(prof, "google") and has_google))          # forgotten or turned off while the brief was made
+        stale = bool(set(b["used"]) - now or (tok and n_docs and not _cfg_for(prof, "google") and has_google) or (n_docs and (dr is None or not dr.get("enabled", True))) or files != json.dumps(ctx_list(prof, ev["id"]), sort_keys=True))          # forgotten or turned off while the brief was made
         if not stale:
             d = os.path.join(prof.store, "briefs"); os.makedirs(d, exist_ok=True); p = os.path.join(d, ev["id"] + ".json")
             if b.get("error") and os.path.exists(p):          # a failed refresh never replaces a good brief
