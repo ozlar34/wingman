@@ -215,7 +215,7 @@ struct IslandView: View {
     case .ghost: Hint(k: "⌥Space", l: live.ghostKind == "question" ? "take it" : "open") { act("hotkey") }
     case .asked: HStack(spacing: 10) { Hint(k: "esc", l: "close") { act("esc") }; Hint(k: "⌘", l: "shortcuts") }
     case .folded: Hint(k: "⌥Space", l: "expand") { act("hotkey") }
-    case .landed: EmptyView()
+    case .landed: if live.listening { ListenBtn(on: true, key: false) { act("listen") } }      // an old recap is open while Wingman listens
     }
   }
 

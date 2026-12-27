@@ -40,7 +40,8 @@ struct CtxResp: Decodable { let items: [CtxItem]?; let error: String? }
   }
   func confirm() {
     guard let m = pick, let ev = m.id, let port = m.port, index >= 0 else { return }
-    post("/context/confirm", ["event_id": ev, "index": index, "understood": edited], port: port) { _ in withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { self.done = true } }
+    post("/context/confirm", ["event_id": ev, "index": index, "understood": edited], port: port) { _ in withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+      if self.files.count > 1 { self.files.removeFirst(); self.result = nil; self.note = ""; self.editing = false } else { self.done = true } } }      // the next file
   }
   func remove() {
     guard let m = pick, let ev = m.id, let port = m.port, index >= 0 else { return }
@@ -60,9 +61,9 @@ struct ContextView: View {
       HStack { Text(c.done ? "Context added" : "Add context").font(.system(size: 16, weight: .medium)).foregroundColor(C1); Spacer(); Hint(k: "esc", l: "close") }
       HStack(spacing: 8) {
         Image(systemName: "doc.text").foregroundColor(C2)
-        Text(c.files.map { $0.lastPathComponent }.joined(separator: ", ")).font(.system(size: 13)).foregroundColor(C1).lineLimit(1)
+        Text((c.files.first?.lastPathComponent ?? "") + (c.files.count > 1 ? "   ·   then \(c.files.count - 1) more" : "")).font(.system(size: 13)).foregroundColor(C1).lineLimit(1)
         Spacer()
-        if let m = c.pick { Text(c.meetings.first(where: { $0.key == m.key })?.port == "8788" ? "PERSONAL" : "WORK").font(.system(size: 9.5, weight: .semibold)).kerning(1.2).foregroundColor(C3)
+        if Set(c.meetings.map(\.port)).count > 1, let m = c.pick { Text(c.meetings.first(where: { $0.key == m.key })?.port == "8788" ? "PERSONAL" : "WORK").font(.system(size: 9.5, weight: .semibold)).kerning(1.2).foregroundColor(C3)
           .padding(.horizontal, 6).padding(.vertical, 2).overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.10))) }
       }.padding(10).background(BG_PANE).clipShape(RoundedRectangle(cornerRadius: 9))
       if c.result == nil {

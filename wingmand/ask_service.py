@@ -110,11 +110,18 @@ def src_slack(prof, cfg, since):
         cur = (j.get("response_metadata") or {}).get("next_cursor")
         if not cur: break
     oldest = str(datetime.fromisoformat(since).replace(tzinfo=timezone.utc).timestamp()); out = []
+    have = set()
     def add(ch_id, ch_name, m, thread):
-        txt = "\n".join(f'{users.get(t.get("user"), t.get("user"))}: {t.get("text","")[:800]}' for t in thread)[:3000]
-        if len(txt.split()) < 6: return
+        if (ch_id, m["ts"]) in have: return          # the search finds the first message of a thread again, without its replies
+        lines = [f'{users.get(t.get("user"), t.get("user"))}: {t.get("text","")[:4000]}' for t in thread]
+        if sum(len(x.split()) for x in lines) < 6: return
+        have.add((ch_id, m["ts"])); parts = [""]
+        for x in lines:           # a long thread is kept in parts, never cut
+            if parts[-1] and len(parts[-1]) + len(x) > 1500: parts.append("")
+            parts[-1] += ("\n" if parts[-1] else "") + x
         d = datetime.fromtimestamp(float(m["ts"]), tz=timezone.utc).strftime("%Y-%m-%d")
-        out.append(dict(id=f'slack:{ch_id}:{m["ts"]}', source="slack", date=d, title=f"Slack #{ch_name}", head=f"Slack #{ch_name} ({d})", text=txt,
+        for k, txt in enumerate(parts):
+            out.append(dict(id=f'slack:{ch_id}:{m["ts"]}' + (f":{k}" if k else ""), source="slack", date=d, title=f"Slack #{ch_name}", head=f"Slack #{ch_name} ({d}{f', part {k + 1} of {len(parts)}' if len(parts) > 1 else ''})", text=txt,
                         group=f'{ch_id}:{m.get("thread_ts", m["ts"])}', people=" ".join({(users.get(t.get("user")) or "").lower() for t in thread}), n_people=0,
                         url=f'https://{cfg.get("workspace", "app.slack.com")}/archives/{ch_id}/p{m["ts"].replace(".", "")}'))
     for ch in cfg.get("channels", []):
@@ -573,7 +580,7 @@ class Index:
         self.db.execute("create table if not exists gaps(source text, key text, text text, primary key(source, key))")     # what a source could not read; stays until it is read
         self.db.execute("create table if not exists items(id text primary key, hash text, source text, date text, title text, head text, text text, grp text, people text, n_people int, url text, emb blob)")
         self.db.execute("create table if not exists forgotten(grp text primary key)")     # deleted by the user: never read again
-        self.lock = threading.Lock(); self.reading = threading.Lock(); self.gen = 0; self.status = {"last_refresh": None, "sources": {}, "errors": {}}
+        self.lock = threading.Lock(); self.writing = threading.RLock(); self.reading = threading.Lock(); self.gen = 0; self.status = {"last_refresh": None, "sources": {}, "errors": {}}
         self.reembed_if_model_changed(); self.load()
 
     def reembed_if_model_changed(self):
@@ -605,9 +612,9 @@ class Index:
         """A source that is turned off leaves the index, the answers in memory and the gaps."""
         pre = ID_PREFIX.get(name)
         if not pre: return 0
-        groups = {g for g, in self.db.execute("select grp from items where id like ?", (pre + "%",))}
+        with self.writing: groups = {g for g, in self.db.execute("select grp from items where id like ?", (pre + "%",))}
         if groups: self.drop_briefs(groups, name == "gdrive")
-        with self.db:
+        with self.writing, self.db:
             n = self.db.execute("delete from items where id like ?", (pre + "%",)).rowcount
             for t in ("runs", "gaps"): self.db.execute(f"delete from {t} where source = ?", (name,))
         for k in ("errors", "sources"): self.status[k].pop(name, None)
@@ -645,11 +652,12 @@ class Index:
                 if have.get(it["id"]) != h: new.append((it, h))
             if new:
                 E = self.embed([f'{it["head"]}\n{it["text"]}' for it, _ in new])
-                if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off meanwhile
-                off = self.forgotten(); new, E = [x for x in new if x[0]["group"] not in off], E[[k for k, (it, _) in enumerate(new) if it["group"] not in off]]     # forgotten while it was read
-                with self.db:
-                    self.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        [(it["id"], h, it["source"], it["date"], it["title"], it["head"], it["text"], it["group"], it["people"], it["n_people"], it["url"], E[k].tobytes()) for k, (it, h) in enumerate(new)])
+                with self.writing:      # Forget and turning off wait here, so nothing deleted is written again
+                  if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off meanwhile
+                  off = self.forgotten(); new, E = [x for x in new if x[0]["group"] not in off], E[[k for k, (it, _) in enumerate(new) if it["group"] not in off]]     # forgotten while it was read
+                  with self.db:
+                      self.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                          [(it["id"], h, it["source"], it["date"], it["title"], it["head"], it["text"], it["group"], it["people"], it["n_people"], it["url"], E[k].tobytes()) for k, (it, h) in enumerate(new)])
             if present is not None:         # forget notes that were deleted, moved or excluded, and the old end of a note that got shorter
                 ids = {x["id"] for x in items}; again = {x["group"] for x in items}
                 gone = [(i,) for i, g in self.db.execute("select id, grp from items where source='notes'") if g not in present or (g in again and i not in ids)]
@@ -681,7 +689,7 @@ class Index:
 
     def forget(self, group):
         """Delete one meeting: its items, its stored files, and the briefs that were made from it."""
-        with self.db: self.db.execute("insert or ignore into forgotten values (?)", (group,)); n = self.db.execute("delete from items where grp = ?", (group,)).rowcount
+        with self.writing, self.db: self.db.execute("insert or ignore into forgotten values (?)", (group,)); n = self.db.execute("delete from items where grp = ?", (group,)).rowcount
         st = self.prof.store; tmp = os.path.join(st, "forgotten.json.tmp"); json.dump(sorted(self.forgotten()), open(tmp, "w")); os.replace(tmp, tmp[:-4])      # archive_granola.py reads it
         files = [os.path.join(st, "meetings", group + ".json")]
         if group.startswith("live:"): f = group[5:]; files = [os.path.join(st, "live", f), os.path.join(st, "recaps", f.replace(".jsonl", ".json"))]
@@ -882,7 +890,7 @@ def retrieve(ix, q, live=False):
             tfs = ix.tf
             hit = mask & np.array([sum(1 for t in topic if t in tfs[i]) >= need for i in range(len(items))], bool)
             if hit.any(): mask = hit           # other words in the sources: then the closest items, and the model decides
-        ql = q.lower(); st = "merged" if "merged" in ql else "closed" if re.search(r"\bclosed\b", ql) else "open" if re.search(r"\b(open|unmerged)\b", ql) else None
+        ql = q.lower(); st = "merged" if re.search(r"\bmerged\b", ql) else "closed" if re.search(r"\bclosed\b", ql) else "open" if re.search(r"\b(open|unmerged)\b", ql) else None
         if st:           # GitHub and GitLab write the state in the first line: "[open; author x]", "[opened]", "[closed, merged 2026-…]"
             def state(x): m_ = re.search(r"\[(open|closed|merged)[^\]]*\]", x["text"].split("\n")[0]); return None if not m_ else "merged" if "merged" in m_[0] else m_[1]
             mask &= np.array([state(x) in ((None, st) if st != "closed" else (None, "closed", "merged")) for x in items], bool)
@@ -957,7 +965,8 @@ def answer(ix, q, depth="brief", live=False):
     if ix.prof.p.get("calendar") and CAL_Q.search(q): srcs = [calendar_source(ix.prof)] + list(srcs); found = True
     note = "" if found else "NOTE: no source matched all filters; these are the closest items.\n"
     if pq.get("_matches", 0) > pq.get("_shown", 0): note = f"NOTE: the search found {pq['_matches']} items that may fit; only {pq['_shown']} are shown here. Check each one, and say that there may be more. Do not give a total.\n"
-    ctx = "\n\n".join(f'[S{n + 1}] {x["source"].upper()} · {x["title"]} · {x["date"]}\n{x["text"][:1100]}' for n, x in enumerate(srcs))
+    cut = 2500 if len(srcs) <= 11 else 1100
+    ctx = "\n\n".join(f'[S{n + 1}] {x["source"].upper()} · {x["title"]} · {x["date"]}\n{x["text"][:cut]}{" [text is cut here]" if len(x["text"]) > cut else ""}' for n, x in enumerate(srcs))
     tail = live_tail(ix.prof) if live else ""
     cm = current_meeting(ix.prof) if live else None
     pctx = ctx_block(ix.prof, (cm or {}).get("id")) if cm else ""
@@ -1026,7 +1035,7 @@ def current_meeting(prof):
         live = [e for e in calendar_events(prof, now - timedelta(hours=3), now + timedelta(minutes=5))
                 if datetime.fromisoformat(e["start"]["dateTime"]) <= now + timedelta(minutes=5) and datetime.fromisoformat(e["end"]["dateTime"]) >= now]
         if live:
-            e = live[-1]; att = [a for a in e.get("attendees", []) if not a.get("resource")]
+            e = ([x for x in live if datetime.fromisoformat(x["start"]["dateTime"]) <= now] or live[:1])[-1]; att = [a for a in e.get("attendees", []) if not a.get("resource")]
             v = {"title": e.get("summary", ""), "attendees": len(att) or 1, "start": e["start"]["dateTime"], "end": e["end"]["dateTime"], "id": e.get("id"),
                  "profile": prof.p.get("name", ""),
                  "online": bool(e.get("hangoutLink") or e.get("conferenceData") or re.search(r"zoom\.us|teams\.microsoft|meet\.google", e.get("description") or "", re.I))}
@@ -1183,8 +1192,8 @@ def build_brief(ix, event_id=None, model=None):
     names = [n.split()[0].lower() for n in att if n]
     prev = sorted({x["group"]: x for x in items if x["source"] == "meeting" and x["date"] < start[:10] and sum(n in x["people"] for n in names) >= max(1, min(3, len(names) // 2))}.values(), key=lambda x: x["date"])[-2:]
     prev_txt = [x for x in items if x["source"] == "meeting" and x["group"] in {p["group"] for p in prev} and ":s" in x["id"]][:8]
-    ctx = "\n\n".join(parts + ["## SLACK\n" + "\n".join(f"[{x['date']}] {x['text'][:800]}" for x in hits),
-                               "## LAST MEETINGS WITH THESE PEOPLE\n" + "\n".join(f"[{x['date']} {x['title']}] {x['text'][:700]}" for x in prev_txt)])
+    ctx = "\n\n".join(parts + ["## SLACK\n" + "\n".join(f"[{x['date']}] {x['text'][:4000]}" for x in hits),
+                               "## LAST MEETINGS WITH THESE PEOPLE\n" + "\n".join(f"[{x['date']} {x['title']}] {x['text'][:2500]}" for x in prev_txt)])
     pc = ctx_block(prof, ev["id"])
     user_msg = (pc + "\n\n" if pc else "") + f"MEETING: {title}\nSTART: {start}\nATTENDEES ({len(att)}): {', '.join(att[:20])}\nDESCRIPTION: {(ev.get('description') or '')[:1500]}\n\n{ctx[:40000]}"
     b = None
@@ -1195,7 +1204,8 @@ def build_brief(ix, event_id=None, model=None):
         except Exception as e: b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; break
     b["context"] = [{"file": c["file"], "note": c["note"], "understood": c["understood"], "confirmed": c["confirmed"]} for c in ctx_list(prof, ev["id"])]
     b.update({"event_id": ev["id"], "title": title, "start": start, "attendees": len(att), "docs": doc_ids, "gaps": gaps, "read": {"docs": n_docs, "slack": len(hits), "meetings": len(prev)}, "used": sorted({x["group"] for x in hits + prev_txt}), "built_at": datetime.now(timezone.utc).isoformat()})
-    if ix.forgotten() & set(b["used"]): return build_brief(ix, event_id, model)          # a meeting was forgotten while the brief was made
+    now = {g for g, in ix.db.execute("select distinct grp from items")}
+    if set(b["used"]) - now or (tok and n_docs and not _cfg_for(prof, "google") and has_google): return build_brief(ix, event_id, model)          # forgotten or turned off while the brief was made
     d = os.path.join(prof.store, "briefs"); os.makedirs(d, exist_ok=True); p = os.path.join(d, ev["id"] + ".json")
     if b.get("error") and os.path.exists(p):          # a failed refresh never replaces a good brief
         try:

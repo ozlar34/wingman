@@ -249,7 +249,7 @@ final class SystemTap {
   let sysConv = Converter16k()
   var me: Segmenter?; var others: Segmenter?; var outPath: String { talk.path }
   /// One recording. The last words of a meeting are still written here when the next one has started.
-  final class Talk { var path = "", out: FileHandle?, recentOthers: [(Date, Set<String>, Set<String>)] = [], waiting: [Mine] = [], live = true }
+  final class Talk { var path = "", out: FileHandle?, recentOthers: [(Date, Set<String>, [String])] = [], waiting: [Mine] = [], live = true }
   private var talk = Talk()
   var running = false; var status = "idle"
   var onStatus: ((String) -> Void)?
@@ -285,7 +285,7 @@ final class SystemTap {
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HHmmss"
     var path = "\(dir)/\(f.string(from: Date())).jsonl"
-    while FileManager.default.fileExists(atPath: path) { try? await Task.sleep(nanoseconds: 200_000_000); path = "\(dir)/\(f.string(from: Date())).jsonl" }      // never over another meeting
+    var n = 1; while FileManager.default.fileExists(atPath: path) { n += 1; path = "\(dir)/\(f.string(from: Date()))_\(n).jsonl" }      // never over another meeting
     if feed == nil, await !AVCaptureDevice.requestAccess(for: .audio) { set("microphone not allowed"); issue("mic", "microphone not allowed: System Settings, Privacy") }   // wait for the answer: a mic started before it stays silent
     guard starting, no == startNo else { return }      // Stop was pressed during the question of macOS
     let k = Talk(); k.path = path; talk = k
@@ -408,10 +408,15 @@ final class SystemTap {
   private func tokens(_ t: String) -> [String] { t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }
   /// The same sentence through the loudspeaker? Not when a "not" or a number is in only one of the two.
   private func hard(_ t: String) -> Set<String> { Set(tokens(t).filter { Self.turns.contains($0) || $0.contains(where: \.isNumber) }) }
+  /// The words that both sentences have, in the same order? "from Monday to Friday" is not an echo of "from Friday to Monday".
+  static func sameOrder(_ a: [String], _ b: [String]) -> Bool {
+    func once(_ x: [String]) -> [String] { x.filter { w in x.filter { $0 == w }.count == 1 } }
+    let A = once(a), B = once(b), both = Set(A).intersection(B); return A.filter(both.contains) == B.filter(both.contains)
+  }
   private func write(_ l: [String: Any], _ k: Talk) {
     let text = l["text"] as? String ?? ""; let w = words(text)
     if text.split(separator: " ").count < 3 && !text.contains("?") && !tokens(text).contains(where: { Self.decisive.contains($0) || $0.contains(where: \.isNumber) }) { return }      // drop fragments ("Peace.", "It's it")
-    if (l["speaker"] as? String) == "others" { k.recentOthers.append((Date(), w, hard(text))); k.recentOthers = k.recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
+    if (l["speaker"] as? String) == "others" { k.recentOthers.append((Date(), w, tokens(text))); k.recentOthers = k.recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
     else {   // hold my lines 3 s: if the meeting audio says the same, it was speaker echo -> drop
       lineNo += 1; let x = Mine(n: lineNo, line: l, text: text, words: w); k.waiting.append(x)
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -425,8 +430,8 @@ final class SystemTap {
   struct Mine { let n: Int; let line: [String: Any]; let text: String; let words: Set<String> }
   private var lineNo = 0
   private func commitMine(_ x: Mine, _ k: Talk) {
-    let h = hard(x.text)
-    for (_, o, oh) in k.recentOthers where !x.words.isEmpty && h == oh && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
+    let mine = tokens(x.text), h = hard(x.text)
+    for (at, o, their) in k.recentOthers where Date().timeIntervalSince(at) < 20 && !x.words.isEmpty && h.isSubset(of: their) && hard(their.joined(separator: " ")).intersection(Self.turns).isSubset(of: h) && Self.sameOrder(mine, their) && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
     commit(x.line, x.text, k)
   }
   private func commit(_ l0: [String: Any], _ text: String, _ k: Talk) {

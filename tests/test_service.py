@@ -297,6 +297,41 @@ def finished_recording_is_in_today_at_once():
     for m, x in ((-9, {"title": "running", "event_id": "running"}), (-1, {})): json.dump({"summary": ["s"], "my_actions": [{"action": "call"}], **x}, open(f"{p.store}/recaps/{(now + timedelta(minutes=m)).strftime('%Y-%m-%d_%H%M%S')}.json", "w"))
     b = S.board(p); assert len(b["done"]) == 2, b["done"]; assert not b["actions"], "the same action is listed twice"
 
+# ---------- round 3 ----------
+@test
+def forgotten_between_the_check_and_the_writing():
+    ix = index(prof({"granola_archive": {}})); real = ix.forgotten; n = []
+    def look():
+        r = real(); n.append(1)
+        if len(n) == 2: threading.Thread(target=ix.forget, args=("m1",)).start(); time.sleep(.3)      # Forget is pressed right after the last check
+        return r
+    ix.forgotten = look
+    with source("granola_archive", lambda *a: [_it("m1:s0")]): ix.refresh()
+    time.sleep(.5); assert not ix.items, "back after Forget"
+@test
+def slack_turned_off_while_the_brief_is_made():
+    p = prof({"slack": {}}, calendar={"demo_events": "x"}); ix = index(p); add(ix, [{"id": "slack:C1:1", "source": "slack", "group": "C1:1", "title": "Slack #x", "text": "secret"}]); S.find_event = lambda *a, **k: ev("e1", 30); seen = []
+    def model(*a, **k): seen.append(str(a)); ix.forget_source("slack"); return {"purpose": "x"}
+    S.llm_struct = model; b = S.build_brief(ix, "e1"); assert b["read"]["slack"] == 0 and "secret" not in seen[-1], b["read"]
+@test
+def running_meeting_comes_before_the_next_for_listening():
+    p = prof(calendar={"demo_events": "x"}); a, b = ev("a", -27, 30), ev("b", 3, 30); S.calendar_events = lambda *x: [a, b]; assert S.current_meeting(p)["id"] == "a"
+    S._now_cache.update(t=0, v=None); S.calendar_events = lambda *x: [b]; assert S.current_meeting(p)["id"] == "b"
+@test
+def unmerged_is_not_merged():
+    ix = index(prof()); add(ix, [{"id": f"github:a#{i}", "source": "github", "title": t, "text": f"PR a#{i}: x [{t}]"} for i, t in enumerate(["open", "closed, merged 2026-12-01"])])
+    parse_as(intent="list", sources=["github"], search="unmerged pull requests", people=[], after=None, before=None); assert [x["title"] for x in S.retrieve(ix, "List my unmerged GitHub pull requests")[1]] == ["open"]
+@test
+def end_of_a_long_slack_thread_is_kept():
+    old = S.slack_client; ts = str(time.time()); m = [{"ts": ts, "user": "U1", "text": "Approved now by all of us here", "reply_count": 9}] + [{"ts": f"{ts}{k}", "user": "U1", "text": f"reply {k} " + "word " * 150} for k in range(9)] + [{"ts": ts + "99", "user": "U1", "text": "The approval is withdrawn"}]
+    def post(u, data=None):
+        n = u.rsplit("/", 1)[1]; d = {"auth.test": {"user_id": "U1"}, "users.list": {"members": [{"id": "U1", "real_name": "Ana"}]}, "conversations.info": {"channel": {"name": "x"}}, "conversations.history": {"messages": [m[0]]}, "conversations.replies": {"messages": m},
+             "search.messages": {"messages": {"matches": [{**m[0], "channel": {"id": "C1", "name": "x"}}], "paging": {"pages": 1}}}}[n]; return R(js={"ok": True, **d})
+    S.slack_client = lambda cfg: ("t", types.SimpleNamespace(post=post), "https://slack/")
+    try: ix = index(prof({"slack": {"channels": ["C1"]}})); ix.refresh()
+    finally: S.slack_client = old
+    t = " ".join(x["text"] for x in ix.items); assert not ix.status["errors"], ix.status["errors"]; assert "withdrawn" in t and "Approved now" in t and "reply 5" in t, len(t)
+
 @contextlib.contextmanager
 def server(p, ix=None):
     """The real server of `serve`, on a free port, without its loops."""

@@ -14,7 +14,7 @@ struct Head: Decodable { let sources: [Source] }
   var live = false; var task: Task<Void, Never>?; var onDone: (() -> Void)?; var lastFirstWord: Double = 0
   var port = ProcessInfo.processInfo.environment["WINGMAN_PORT"] ?? "8787"
   func copy() { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(answer, forType: .string); status = "copied" }
-  func show(_ q: String, _ a: String, _ s: [Source]) { task?.cancel(); question = q; answer = a; busy = false; withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { sources = Array(s.prefix(6)) }; status = "prefetched · instant" }
+  func show(_ q: String, _ a: String, _ s: [Source]) { task?.cancel(); question = q; answer = a; busy = false; withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { sources = Array(s.prefix(30)) }; status = "prefetched · instant" }
   func ask() {
     let q = question.trimmingCharacters(in: .whitespaces); guard !q.isEmpty else { return }
     task?.cancel(); answer = ""; busy = true; status = "searching…"; let t0 = CACurrentMediaTime()
@@ -32,8 +32,8 @@ struct Head: Decodable { let sources: [Source] }
           if b == 0x1d { mode = (mode == 1) ? 2 : 1
             if mode == 2, let h = try? JSONDecoder().decode(Head.self, from: head) {
               status = String(format: "sources %.1fs", CACurrentMediaTime() - t0)
-              for (i, s) in h.sources.prefix(6).enumerated() {
-                try? await Task.sleep(nanoseconds: i == 0 ? 0 : 70_000_000)
+              for (i, s) in h.sources.prefix(30).enumerated() {
+                if i > 0 && i < 6 { try? await Task.sleep(nanoseconds: 70_000_000) }      // the cards come one by one; the rest must not hold up the answer
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) { sources.append(s) } } }
             continue }
           if b == 0x1e { mode = 3; continue }
@@ -234,7 +234,7 @@ struct DemoBackdrop: View {
     case .ghost: takeGhost()
     case .asked: surface(key: true)
     case .folded: set(.asked); surface(key: true)
-    case .landed: set(.idle); m.manual = false; hideIfIdle()
+    case .landed: m.manual = false; if listener.active { set(.listening) } else { set(.idle); hideIfIdle() }
     }
     let ps = NSScreen.screens.first(where: { NSMouseInRect(NSPoint(x: panel.frame.midX, y: panel.frame.maxY - 30), $0.frame, false) })
     if screenChoice == "mouse" && ps != targetScreen() { place() }
@@ -360,11 +360,11 @@ struct DemoBackdrop: View {
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(m.port)/brief" + ev)!) { d, _, _ in
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d) else { return }
       guard b.event_id != nil, b.error == nil else {      // no brief any more: forgotten, turned off or cancelled
-        DispatchQueue.main.async { self.live.next = ""; if !self.listener.active && !self.live.showBrief && !self.live.showToday { self.live.brief = nil; if self.live.phase == .pre && self.live.started.isEmpty { self.set(.idle); self.hideIfIdle() } } }
+        DispatchQueue.main.async { self.live.next = ""; if self.listener.active { self.briefForNow(first: false) }; if !self.listener.active && !self.live.showBrief && !self.live.showToday { self.live.brief = nil; if self.live.phase == .pre && self.live.started.isEmpty { self.set(.idle); self.hideIfIdle() } } }
         return
       }
       DispatchQueue.main.async {
-        if self.listener.active {      // while listening: only say that the next meeting comes
+        if self.listener.active { self.briefForNow(first: false)      // while listening: only say that the next meeting comes
           if let s = b.startDate?.timeIntervalSinceNow, s > -60, s < 10 * 60, b.event_id != self.meetingBrief?.event_id, let t = b.title { self.live.next = "Next: \(t) " + (s < 60 ? "now" : "in \(Int(s / 60)) min") } else { self.live.next = "" }
           return
         }
@@ -378,16 +378,24 @@ struct DemoBackdrop: View {
   }
   /// At Start: the brief of the meeting that is running now, not of the next one. None = no brief, never a wrong one.
   /// It is also kept apart from the brief on the screen: Today can show the brief of another meeting while Wingman listens.
-  func briefForNow() {
-    let port = m.port; meetingBrief = nil
+  /// Asked again every 30 s: a brief can be forgotten, and in the first minutes the meeting before can still be in the calendar.
+  func briefForNow(first: Bool = true) {
+    let port = m.port; if first { meetingBrief = nil }
     func json(_ path: String, _ done: @escaping (Data?) -> Void) { URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)\(path)")!) { d, _, _ in DispatchQueue.main.async { done(d) } }.resume() }
+    func use(_ id: String) {
+      json("/brief?event=" + id) { d in
+        guard self.listener.active, let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }) else { return }      // no reply: keep what is there
+        let old = self.meetingBrief?.event_id ?? self.live.brief?.event_id
+        self.meetingBrief = b.event_id == id && b.error == nil ? b : nil
+        if !self.live.showBrief && (first || old == id || self.live.brief?.event_id == old) { self.live.brief = self.meetingBrief }
+      }
+    }
+    if !first, let id = meetingBrief?.event_id, (live.startedAt?.timeIntervalSinceNow ?? 0) < -10 * 60 { use(id); return }
     json("/now") { d in
       let id = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["id"] as? String
-      guard let id, id.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil else {
-        if let s = self.live.brief?.startDate?.timeIntervalSinceNow, abs(s) < 10 * 60 { self.meetingBrief = self.live.brief; return }; self.live.brief = nil; return }
-      if self.live.brief?.event_id == id { self.meetingBrief = self.live.brief; return }
-      self.live.brief = nil
-      json("/brief?event=" + id) { d in if let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }), b.event_id == id, b.error == nil, self.listener.active { self.live.brief = b; self.meetingBrief = b } }
+      if let id, id.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil { use(id) }
+      else if let b = first ? self.live.brief : self.meetingBrief, let s = b.startDate?.timeIntervalSinceNow, let id = b.event_id, abs(s) < 10 * 60 || !first { use(id) }
+      else if first { self.live.brief = nil }
     }
   }
   func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { !Self.filler.contains($0) }) }
@@ -505,7 +513,8 @@ struct DemoBackdrop: View {
       live.micHint = ""; listenItem.title = "Start listening"; m.live = false; closeOverlays(); ghostTimer?.invalidate(); live.listening = false
       guard recorded else { listener.stop(); set(.idle); hideIfIdle(); return }      // stopped while the speech model was loading
       live.recap = nil; live.recapError = ""; live.recapping = true; set(.landed); surface(key: true)
-      listener.stop { [weak self] file in self?.makeRecap(file) }     // the recap waits for the last words
+      recapNo += 1; let n = recapNo
+      listener.stop { [weak self] file in guard let self else { return }; self.makeRecap(file, show: n == self.recapNo) }     // the recap waits for the last words
     } else {
       closeOverlays(); listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.started = ""; shownPointers = []; live.listening = true
       if let p = profiles.first(where: { $0.name == live.profile }) { listener.profile = p }
@@ -514,14 +523,15 @@ struct DemoBackdrop: View {
       Task { await listener.start(); if !listener.active { listenItem.title = "Start listening"; live.listening = false; m.live = false } }     // did not start: the pill says why
     }
   }
-  var lastRecap = ""
-  func makeRecap(_ file: String) {
-    lastRecap = file; live.recapping = true; live.recapError = ""
+  var lastRecap = "", recapNo = 0
+  /// `show` false: a meeting that ended before the last one. Its recap is made too, and is in Today.
+  func makeRecap(_ file: String, show: Bool = true) {
+    if show { lastRecap = file; live.recapping = true; live.recapError = "" }
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/recap")!); req.httpMethod = "POST"; req.timeoutInterval = 300
     req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["file": file])
     URLSession.shared.dataTask(with: req) { d, _, _ in
       let r = d.flatMap { try? JSONDecoder().decode(Recap.self, from: $0) }
-      DispatchQueue.main.async { guard self.lastRecap == file else { return }; withAnimation(self.live.spring()) { self.live.recap = r?.error == nil ? r : nil; self.live.recapping = false
+      DispatchQueue.main.async { guard show, self.lastRecap == file else { return }; withAnimation(self.live.spring()) { self.live.recap = r?.error == nil ? r : nil; self.live.recapping = false
         self.live.recapError = r == nil ? "Wingman's service does not reply." : r?.error ?? "" } }
     }.resume()
   }
