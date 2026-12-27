@@ -113,10 +113,10 @@ def src_slack(prof, cfg, since):
     have = set()
     def add(ch_id, ch_name, m, thread):
         if (ch_id, m["ts"]) in have: return          # the search finds the first message of a thread again, without its replies
-        lines = [f'{users.get(t.get("user"), t.get("user"))}: {t.get("text","")[:4000]}' for t in thread]
+        lines = [f'{users.get(t.get("user"), t.get("user"))}: {t.get("text","")}' for t in thread]
         if sum(len(x.split()) for x in lines) < 6: return
         have.add((ch_id, m["ts"])); parts = [""]
-        for x in lines:           # a long thread is kept in parts, never cut
+        for x in [x[k:k + 1500] for x in lines for k in range(0, len(x), 1500)]:           # a long thread or message is kept in parts, never cut
             if parts[-1] and len(parts[-1]) + len(x) > 1500: parts.append("")
             parts[-1] += ("\n" if parts[-1] else "") + x
         d = datetime.fromtimestamp(float(m["ts"]), tz=timezone.utc).strftime("%Y-%m-%d")
@@ -589,8 +589,8 @@ class Index:
         rows = self.db.execute("select id, head, text from items").fetchall()
         for i in range(0, len(rows), 256):
             part = rows[i:i + 256]; E = self.embed([f"{h}\n{t}" for _, h, t in part])
-            with self.db: self.db.executemany("update items set emb = ? where id = ?", [(E[k].tobytes(), part[k][0]) for k in range(len(part))])
-        with self.db: self.db.execute("insert or replace into meta values ('embed_model', ?)", (self.prof.embed_model,))
+            with self.writing, self.db: self.db.executemany("update items set emb = ? where id = ?", [(E[k].tobytes(), part[k][0]) for k in range(len(part))])
+        with self.writing, self.db: self.db.execute("insert or replace into meta values ('embed_model', ?)", (self.prof.embed_model,))
 
     _local = None
     def embed(self, texts, query=False):
@@ -646,7 +646,7 @@ class Index:
             self.status["errors"].pop(name, None)
             have = dict(self.db.execute("select id, hash from items where id like ?", ("live:%",))) if name == "wingman_live" else \
                    dict(self.db.execute("select id, hash from items where source in (?,?)", ({"granola_archive": "meeting", "gdrive": "drive", "onedrive": "drive", "outlook_mail": "email", "imap": "email", "teams_chat": "chat", "local_folder": "notes"}.get(name, name), name)))
-            new = []; off = self.forgotten(); items = [x for x in items if x["group"] not in off]
+            new = []; gone = []; off = self.forgotten(); items = [x for x in items if x["group"] not in off]
             for it in {x["id"]: x for x in items}.values():
                 h = hashlib.sha1((it["head"] + it["text"]).encode()).hexdigest()
                 if have.get(it["id"]) != h: new.append((it, h))
@@ -655,16 +655,20 @@ class Index:
                 with self.writing:      # Forget and turning off wait here, so nothing deleted is written again
                   if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off meanwhile
                   off = self.forgotten(); new, E = [x for x in new if x[0]["group"] not in off], E[[k for k, (it, _) in enumerate(new) if it["group"] not in off]]     # forgotten while it was read
-                  with self.db:
+                  with self.writing, self.db:
                       self.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)",
                           [(it["id"], h, it["source"], it["date"], it["title"], it["head"], it["text"], it["group"], it["people"], it["n_people"], it["url"], E[k].tobytes()) for k, (it, h) in enumerate(new)])
             if present is not None:         # forget notes that were deleted, moved or excluded, and the old end of a note that got shorter
                 ids = {x["id"] for x in items}; again = {x["group"] for x in items}
                 gone = [(i,) for i, g in self.db.execute("select id, grp from items where source='notes'") if g not in present or (g in again and i not in ids)]
-                with self.db: self.db.executemany("delete from items where id = ?", gone)
-            if new or (present is not None and gone): self.load()          # at once: the other sources can still take minutes
+                with self.writing, self.db: self.db.executemany("delete from items where id = ?", gone)
+            if name != "local_folder" and items:        # a document or a thread that got shorter leaves no old end
+                ids = {x["id"] for x in items}; whole = {x["group"] for x in items} if name in ("gdrive", "confluence", "onedrive", "granola_archive", "wingman_live") else set()
+                gone = [(i,) for i, g in self.db.execute("select id, grp from items") if i not in ids and (g in whole or (name == "slack" and re.sub(r"^(slack:[^:]+:[^:]+):\d+$", r"\1", i) in ids))]
+                with self.writing, self.db: self.db.executemany("delete from items where id = ?", gone)
+            if new or gone: self.load()          # at once: the other sources can still take minutes
             gaps = cfg["_gaps"]; again = [t for t, a in gaps.values() if a]
-            with self.db:
+            with self.writing, self.db:
                 read = {x["group"] for x in items} | ({"cap"} if since == self.prof.since else set())      # read now, so an old gap about it is over
                 old = [k for k, in self.db.execute("select key from gaps where source = ?", (name,)) if k in read or not k.startswith(("cap", ID_PREFIX.get(name) or "-")) or (present is not None and k != "cap" and k not in present)]
                 self.db.executemany("delete from gaps where source = ? and key = ?", [(name, k) for k in old])
@@ -673,7 +677,7 @@ class Index:
             self.status["sources"][name] = {**({"forgotten_now": len(gone)} if present is not None else {}), "fetched": len(items), "since": since, "embedded_now": len(new)}
         if days:
             cutoff = keep_from
-            with self.db: n = self.db.execute("delete from items where date < ?", (cutoff,)).rowcount
+            with self.writing, self.db: n = self.db.execute("delete from items where date < ?", (cutoff,)).rowcount
             self.status["retention"] = {"days": days, "cutoff": cutoff, "deleted_now": n}
         self.status["last_refresh"] = datetime.now(timezone.utc).isoformat(); self.load()
 
@@ -699,6 +703,9 @@ class Index:
         self.load(); _board_cache["t"] = 0; return n
 
     def load(self):
+        with self.writing: self._load()         # read and swap in one step: an older copy never replaces a newer one
+
+    def _load(self):
         rows = self.db.execute("select id, source, date, title, head, text, grp, people, n_people, url, emb from items").fetchall()
         items = [dict(zip(["id", "source", "date", "title", "head", "text", "group", "people", "n_people", "url"], r[:10])) for r in rows]
         E = np.vstack([np.frombuffer(r[10], dtype=np.float32) for r in rows]) if rows else np.zeros((0, 384), np.float32)
@@ -844,6 +851,7 @@ def parsed(txt):
 
 LIST_NOISE = set("""mr mrs merge merged request requests ticket tickets jira slack gitlab github meeting meetings item items list all every each show give tell open closed done current
  issue issues pull prs action actions task tasks todo todos note notes email emails mail mails doc docs document documents file files drive confluence day days month months year today yesterday
+ decision decisions decided agreed agreement agreements commitment commitments promise promises promised topic topics update updates news summary past week weeks weekly made make taken
  from with that this there have has had are were been and any our your their you who does""".split())
 def retrieve(ix, q, live=False):
     prof = ix.prof; today = date.today(); t0 = time.time()
@@ -873,6 +881,8 @@ def retrieve(ix, q, live=False):
             except Exception: pass
         sq = " ".join([sq] + alts)
         sc = dense + float(prof.p.get("keyword_weight", 0.35)) * ix.bm25(q + " " + sq) + np.array([recency(x["date"], today) for x in items], np.float32)
+    if re.search(r"(?i)\b(last|past) week\b|\bletzte\w* woche\b", q):       # people also mean the days since then: from Monday of the week before, up to today
+        mon = today - timedelta(days=today.weekday() + 7); pq["after"] = min(x for x in (pq.get("after"), mon.isoformat(), (today - timedelta(days=7)).isoformat()) if x) if pq.get("after") and pq["after"] >= (mon - timedelta(days=7)).isoformat() else mon.isoformat(); pq["before"] = today.isoformat()
     ids = [i.lower() for i in re.findall(r"[A-Za-z]+-\d+|!\d+", q)]
     ppl = [p.lower() for p in pq.get("people") or []]; srcs = set(pq.get("sources") or []); srcs |= {"gmail"} if "email" in srcs else set()
     def ok(x):
@@ -939,6 +949,12 @@ def live_tail(prof, minutes=5, max_chars=4000):
     return "\n".join(out)[-max_chars:]
 
 CAL_Q = re.compile(r"\b(meetings?|calendar|appointments?|agenda|schedules?d?|sessions?|calls?|events?|busy|free|today|tonight|tomorrow|this week|next week|termine?|kalender|besprechung\w*|heute|morgen|toplant\w*|takvim\w*|bugün|yarın)\b", re.I)
+ABOUT_Q = re.compile(r"\b(accounts?|sources?|connections?|connected|konten|konto|quellen|hesap\w*)\b", re.I)
+def about_source(prof):
+    """What Wingman reads, as one source: it must be able to say this about itself."""
+    rows = [f"{c['label']}: " + ("off" if not c["connected"] else "on" + {"down": ", but it does not work now", "partial": ", read only in part"}.get(c["status"], "")) for c in connections(prof)["connections"]]
+    rows += [f"Folder: {p.strip()}" for p in str(((prof.p.get("sources") or {}).get("local_folder") or {}).get("paths", "")).split(",") if p.strip()]
+    return dict(id="about:sources", source="wingman", date=date.today().isoformat(), title="Settings, Connections", head="Settings, Connections", text="The accounts that Wingman itself reads (change them in Settings, Connections):\n" + "\n".join(rows), group="about", people="", n_people=0, url=None)
 def calendar_source(prof):
     """The calendar of the next 7 days as one source for a question about meetings."""
     now = datetime.now().astimezone()
@@ -963,6 +979,7 @@ def answer(ix, q, depth="brief", live=False):
     if depth == "deep" and len(srcs) < 14:
         pass
     if ix.prof.p.get("calendar") and CAL_Q.search(q): srcs = [calendar_source(ix.prof)] + list(srcs); found = True
+    if ABOUT_Q.search(q): srcs = [about_source(ix.prof)] + list(srcs); found = True
     note = "" if found else "NOTE: no source matched all filters; these are the closest items.\n"
     if pq.get("_matches", 0) > pq.get("_shown", 0): note = f"NOTE: the search found {pq['_matches']} items that may fit; only {pq['_shown']} are shown here. Check each one, and say that there may be more. Do not give a total.\n"
     cut = 2500 if len(srcs) <= 11 else 1100
@@ -1204,16 +1221,19 @@ def build_brief(ix, event_id=None, model=None):
         except Exception as e: b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; break
     b["context"] = [{"file": c["file"], "note": c["note"], "understood": c["understood"], "confirmed": c["confirmed"]} for c in ctx_list(prof, ev["id"])]
     b.update({"event_id": ev["id"], "title": title, "start": start, "attendees": len(att), "docs": doc_ids, "gaps": gaps, "read": {"docs": n_docs, "slack": len(hits), "meetings": len(prev)}, "used": sorted({x["group"] for x in hits + prev_txt}), "built_at": datetime.now(timezone.utc).isoformat()})
-    now = {g for g, in ix.db.execute("select distinct grp from items")}
-    if set(b["used"]) - now or (tok and n_docs and not _cfg_for(prof, "google") and has_google): return build_brief(ix, event_id, model)          # forgotten or turned off while the brief was made
-    d = os.path.join(prof.store, "briefs"); os.makedirs(d, exist_ok=True); p = os.path.join(d, ev["id"] + ".json")
-    if b.get("error") and os.path.exists(p):          # a failed refresh never replaces a good brief
-        try:
-            old = json.load(open(p))
-            if not old.get("error"): return old
-        except Exception: pass
-    json.dump(b, open(p, "w"), indent=1)
-    return b
+    with ix.writing:            # Forget and turning off wait until the file is there, and then delete it
+        now = {g for g, in ix.db.execute("select distinct grp from items")}
+        stale = bool(set(b["used"]) - now or (tok and n_docs and not _cfg_for(prof, "google") and has_google))          # forgotten or turned off while the brief was made
+        if not stale:
+            d = os.path.join(prof.store, "briefs"); os.makedirs(d, exist_ok=True); p = os.path.join(d, ev["id"] + ".json")
+            if b.get("error") and os.path.exists(p):          # a failed refresh never replaces a good brief
+                try:
+                    old = json.load(open(p))
+                    if not old.get("error"): return old
+                except Exception: pass
+            json.dump(b, open(p, "w"), indent=1)
+            return b
+    return build_brief(ix, event_id, model)
 
 _ev_cache = {"t": 0, "v": None}
 def _near_events(prof):
@@ -1257,7 +1277,8 @@ others_actions: things other people committed to (use names only if said in the 
 def build_recap(ix, fname=None):
     prof = ix.prof; d = os.path.join(prof.store, "live")
     fs = sorted(f for f in os.listdir(d) if f.endswith(".jsonl")) if os.path.isdir(d) else []
-    f = fname if fname in fs else (fs[-1] if fs else None)
+    if fname and fname not in fs: return {"error": "the transcript of this meeting is not there"}       # never the recap of another meeting
+    f = fname or (fs[-1] if fs else None)
     if not f: return {}
     lines = [json.loads(l) for l in open(os.path.join(d, f)) if l.strip()]
     if not lines: return {"file": f, "summary": [], "decisions": [], "my_actions": [], "others_actions": []}
@@ -1274,7 +1295,10 @@ def build_recap(ix, fname=None):
         st = datetime.strptime(f[:17], "%Y-%m-%d_%H%M%S").astimezone().astimezone(timezone.utc).isoformat()
         r["usage"] = usage_summary(prof, st)
     except Exception: pass
-    od = os.path.join(prof.store, "recaps"); os.makedirs(od, exist_ok=True); json.dump(r, open(os.path.join(od, f.replace(".jsonl", ".json")), "w"), indent=1)
+    od = os.path.join(prof.store, "recaps"); os.makedirs(od, exist_ok=True)
+    with ix.writing:
+        if not os.path.exists(os.path.join(d, f)): return {"error": "this meeting was forgotten"}      # while the recap was made
+        json.dump(r, open(os.path.join(od, f.replace(".jsonl", ".json")), "w"), indent=1)
     return r
 
 # ---------- today board (desktop widget + panel): left today, done today, open actions ----------
@@ -1283,8 +1307,8 @@ def _brief_for_time(prof, st, window_min=45):
     for f in os.listdir(bd) if os.path.isdir(bd) else []:
         try: b = json.load(open(os.path.join(bd, f))); bs = datetime.fromisoformat(b["start"])
         except Exception: continue
-        dt = abs((bs - st).total_seconds())
-        if dt < window_min * 60 and (best is None or dt < best[0]): best = (dt, b)
+        late = (st - bs).total_seconds(); dt = abs(late)          # a recording can start 10 min early, not more: before that it is another call
+        if -600 <= late < window_min * 60 and (best is None or dt < best[0]): best = (dt, b)
     return best[1] if best else None
 
 def recap_list(prof, days=7):
@@ -1362,7 +1386,7 @@ def board(prof):
                          "raise": rz.get("point"), "raise_why": rz.get("why"), "question": lq.get("q"), "answer": lq.get("say"),
                          "built_at": b.get("built_at") if ok else None, "brief_at": (sd - timedelta(minutes=lead)).isoformat() if n >= minp else None})
         elif not solo and n >= minp:
-            far = lambda x: abs((datetime.fromisoformat(x["start"]) - sd).total_seconds())
+            def far(x): t = (datetime.fromisoformat(x["start"]) - sd).total_seconds(); return abs(t) if t >= -600 else 1e9
             r = next((x for x in recs if x.get("event_id") and x["event_id"] == e.get("id")), None) or min((x for x in recs if x.get("event_id") not in ids and far(x) < 45 * 60), key=far, default=None)     # the recap of another meeting never
             g = next((x for x in gran if x["start"] and abs((datetime.fromisoformat(x["start"].replace("Z", "+00:00")) - sd).total_seconds()) < 20 * 60), None)
             if not r and not g: continue
@@ -1433,11 +1457,13 @@ def ctx_save(prof, event_id, items):
 
 def ctx_add(ix, event_id, path, note, title=""):
     prof = ix.prof; d = ctx_dir(prof, event_id)
-    dst = os.path.join(d, os.path.basename(path)); shutil.copy2(path, dst)
+    name = os.path.basename(path); base, ext = os.path.splitext(name); n = 1
+    while any(x["file"] == name for x in ctx_list(prof, event_id)): n += 1; name = f"{base} ({n}){ext}"          # another file with this name is there: keep both
+    dst = os.path.join(d, name); shutil.copy2(path, dst)
     text = file_text(dst)
     r = llm_struct(prof, prof.deep_model, CTX.format(user=prof.user), f"MEETING: {title}\nNOTE FROM {prof.user.upper()}: {note}\nFILE: {os.path.basename(path)}\n\n{text}", CTX_SCHEMA, "context", max_tokens=6000)
     items = ctx_list(prof, event_id)
-    items.append({"file": os.path.basename(path), "note": note, "chars": len(text), "understood": r.get("understood", ""), "key_points": r.get("key_points", []),
+    items.append({"file": name, "note": note, "chars": len(text), "understood": r.get("understood", ""), "key_points": r.get("key_points", []),
                   "use_for": r.get("use_for", ""), "confirmed": False, "added_at": datetime.now(timezone.utc).isoformat()})
     ctx_save(prof, event_id, items); return items
 

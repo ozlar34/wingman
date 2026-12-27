@@ -261,7 +261,8 @@ struct DemoBackdrop: View {
       }.resume()
     }
     g.notify(queue: .main) {
-      if let best = hits.max(by: { $0.1 < $1.1 }) { self.activate(best.0) }     // the most recently started meeting
+      let now = Date(), started = hits.filter { $0.1 <= now }      // a running meeting comes before one that starts soon
+      if let best = started.max(by: { $0.1 < $1.1 }) ?? hits.min(by: { $0.1 < $1.1 }) { self.activate(best.0) }
       else if self.live.profile.isEmpty, let p = self.profiles.first { self.activate(p.name) }
       completion()
     }
@@ -352,6 +353,7 @@ struct DemoBackdrop: View {
   }
 
   // ----- brief -----
+  var talkNo = 0
   var meetingBrief: Brief?                // of the meeting Wingman listens to
   var dismissedBriefs: Set<String> = []   // closed with Esc
   var briefIsCurrent: Bool { guard let d = live.brief?.startDate else { return false }; let s = d.timeIntervalSinceNow; return s < 20 * 60 && s > -120 * 60 }
@@ -380,11 +382,11 @@ struct DemoBackdrop: View {
   /// It is also kept apart from the brief on the screen: Today can show the brief of another meeting while Wingman listens.
   /// Asked again every 30 s: a brief can be forgotten, and in the first minutes the meeting before can still be in the calendar.
   func briefForNow(first: Bool = true) {
-    let port = m.port; if first { meetingBrief = nil }
+    if first { talkNo += 1 }; let talk = talkNo, port = m.port; if first { meetingBrief = nil }
     func json(_ path: String, _ done: @escaping (Data?) -> Void) { URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)\(path)")!) { d, _, _ in DispatchQueue.main.async { done(d) } }.resume() }
     func use(_ id: String) {
       json("/brief?event=" + id) { d in
-        guard self.listener.active, let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }) else { return }      // no reply: keep what is there
+        guard self.listener.active, talk == self.talkNo, let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }) else { return }      // no reply: keep what is there
         let old = self.meetingBrief?.event_id ?? self.live.brief?.event_id
         self.meetingBrief = b.event_id == id && b.error == nil ? b : nil
         if !self.live.showBrief && (first || old == id || self.live.brief?.event_id == old) { self.live.brief = self.meetingBrief }
@@ -392,18 +394,19 @@ struct DemoBackdrop: View {
     }
     if !first, let id = meetingBrief?.event_id, (live.startedAt?.timeIntervalSinceNow ?? 0) < -10 * 60 { use(id); return }
     json("/now") { d in
+      guard talk == self.talkNo else { return }      // the reply belongs to the recording before
       let id = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["id"] as? String
       if let id, id.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil { use(id) }
       else if let b = first ? self.live.brief : self.meetingBrief, let s = b.startDate?.timeIntervalSinceNow, let id = b.event_id, abs(s) < 10 * 60 || !first { use(id) }
       else if first { self.live.brief = nil }
     }
   }
-  func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { !Self.filler.contains($0) }) }
-  static let filler = Set("a an the can could would will you your please so and okay ok well just me us tell i we do does is are of to in for on at".split(separator: " ").map(String.init))
+  func words(_ t: String) -> [String] { t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { !Self.filler.contains($0) } }
+  static let filler = Set("a an the can could would will please so and okay ok well just do does is are of to in for on at".split(separator: " ").map(String.init))
   // A ready answer is only safe when it is really the same question: every word that carries meaning is equal (also "not", "why" and numbers), and no gaps like "[date]" in it.
   func preparedMatch(_ text: String, _ b: Brief?) -> BriefQ? {
-    let w = words(text).subtracting(words(userName)); guard w.count >= 2 else { return nil }
-    return (b?.likely_questions ?? []).first { !$0.say.contains("[") && words($0.q).subtracting(words(userName)) == w }
+    let w = words(text), names = words(userName), key = w.filter { !names.contains($0) }; guard key.count >= 2 else { return nil }
+    return (b?.likely_questions ?? []).first { !$0.say.contains("[") && words($0.q).filter { !names.contains($0) } == key }      // the same order too: "from Monday to Friday" is not "from Friday to Monday"
   }
   func sayPrepared(_ q: BriefQ) {
     withAnimation(live.spring()) { live.showBrief = false }
@@ -482,12 +485,13 @@ struct DemoBackdrop: View {
     URLSession.shared.dataTask(with: req) { d, _, _ in
       guard let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let nq = j["question"] as? String, !nq.isEmpty else { return }
       let srcs = (try? JSONDecoder().decode([Source].self, from: JSONSerialization.data(withJSONObject: j["sources"] ?? []))) ?? []
-      DispatchQueue.main.async { withAnimation(self.live.spring()) { self.live.nextQ = nq; self.live.nextReady = true }; self.live.nextAnswer = (j["answer"] as? String) ?? ""; self.live.nextSources = srcs }
+      DispatchQueue.main.async { withAnimation(self.live.spring()) { self.live.nextQ = nq; self.live.nextReady = true }; self.nextAt = Date(); self.live.nextAnswer = (j["answer"] as? String) ?? ""; self.live.nextSources = srcs }
     }.resume()
   }
+  var nextAt = Date.distantPast       // an older ready answer is asked again: a source can be deleted or changed since then
   func askNext() {
     guard !live.nextQ.isEmpty else { return }
-    if live.nextReady { m.show(live.nextQ, live.nextAnswer, live.nextSources); let q = live.nextQ; live.nextQ = ""; m.question = q; afterAnswer() }
+    if live.nextReady && -nextAt.timeIntervalSinceNow < 90 { m.show(live.nextQ, live.nextAnswer, live.nextSources); let q = live.nextQ; live.nextQ = ""; m.question = q; afterAnswer() }
     else { m.question = live.nextQ; live.nextQ = ""; m.ask() }
   }
   func feedback(_ up: Bool) {
@@ -516,6 +520,7 @@ struct DemoBackdrop: View {
       recapNo += 1; let n = recapNo
       listener.stop { [weak self] file in guard let self else { return }; self.makeRecap(file, show: n == self.recapNo) }     // the recap waits for the last words
     } else {
+      live.nextQ = ""; live.nextReady = false; live.nextAnswer = ""; live.nextSources = []
       closeOverlays(); listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.started = ""; shownPointers = []; live.listening = true
       if let p = profiles.first(where: { $0.name == live.profile }) { listener.profile = p }
       set(.listening); surface(key: false); briefForNow()

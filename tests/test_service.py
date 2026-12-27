@@ -323,14 +323,71 @@ def unmerged_is_not_merged():
     parse_as(intent="list", sources=["github"], search="unmerged pull requests", people=[], after=None, before=None); assert [x["title"] for x in S.retrieve(ix, "List my unmerged GitHub pull requests")[1]] == ["open"]
 @test
 def end_of_a_long_slack_thread_is_kept():
-    old = S.slack_client; ts = str(time.time()); m = [{"ts": ts, "user": "U1", "text": "Approved now by all of us here", "reply_count": 9}] + [{"ts": f"{ts}{k}", "user": "U1", "text": f"reply {k} " + "word " * 150} for k in range(9)] + [{"ts": ts + "99", "user": "U1", "text": "The approval is withdrawn"}]
+    old = S.slack_client; ts = str(time.time()); m = [{"ts": ts, "user": "U1", "text": "Approved now by all of us here", "reply_count": 9}] + [{"ts": f"{ts}{k}", "user": "U1", "text": f"reply {k} " + "word " * 150} for k in range(9)] + [{"ts": ts + "99", "user": "U1", "text": "The approval is withdrawn " + "word " * 900 + "very end"}]
     def post(u, data=None):
         n = u.rsplit("/", 1)[1]; d = {"auth.test": {"user_id": "U1"}, "users.list": {"members": [{"id": "U1", "real_name": "Ana"}]}, "conversations.info": {"channel": {"name": "x"}}, "conversations.history": {"messages": [m[0]]}, "conversations.replies": {"messages": m},
              "search.messages": {"messages": {"matches": [{**m[0], "channel": {"id": "C1", "name": "x"}}], "paging": {"pages": 1}}}}[n]; return R(js={"ok": True, **d})
     S.slack_client = lambda cfg: ("t", types.SimpleNamespace(post=post), "https://slack/")
     try: ix = index(prof({"slack": {"channels": ["C1"]}})); ix.refresh()
     finally: S.slack_client = old
-    t = " ".join(x["text"] for x in ix.items); assert not ix.status["errors"], ix.status["errors"]; assert "withdrawn" in t and "Approved now" in t and "reply 5" in t, len(t)
+    t = " ".join(x["text"] for x in ix.items); assert not ix.status["errors"], ix.status["errors"]; assert "withdrawn" in t and "very end" in t and "Approved now" in t and "reply 5" in t, len(t)
+
+@test
+def list_of_decisions_reads_all_meetings():
+    ix = index(prof()); add(ix, [{"id": f"m{i}:s0", "group": f"m{i}", "title": f"M{i}", "text": t} for i, t in enumerate(["## Decisions\nStart in May", "We agreed on ten percent", "Ana will send the plan, we go with option B"])])
+    parse_as(intent="list", sources=[], search="decisions and actions", people=[], after=None, before=None); got = {x["title"] for x in S.retrieve(ix, "List all decisions and actions of the last 7 days")[1]}; assert len(got) == 3, got
+
+# ---------- round 4 ----------
+@test
+def old_copy_of_the_index_does_not_come_back():
+    ix = index(prof()); add(ix, [{"id": "m1:s0", "group": "m1", "title": "Secret"}]); real = S.Counter; hit = []
+    def slow(*a):          # a load has read the database; now Forget runs
+        if not hit: hit.append(1); threading.Thread(target=ix.forget, args=("m1",)).start(); time.sleep(.3)
+        return real(*a)
+    S.Counter = slow
+    try: ix.load()
+    finally: S.Counter = real
+    time.sleep(.5); assert not ix.items, "the deleted meeting is in memory again"
+@test
+def forgotten_while_the_brief_is_saved():
+    p = prof(calendar={"demo_events": "x"}); ix = index(p); add(ix, [{"id": "m1:s0", "group": "m1", "title": "Secret", "text": "x", "people": "anna, ben", "date": (date.today() - timedelta(days=2)).isoformat()}])
+    e = ev("e1", 30); e["attendees"] = [{"displayName": "Anna"}, {"displayName": "Ben"}]; S.find_event = lambda *a, **k: e; S.llm_struct = lambda *a, **k: {"purpose": "x"}; S.calendar_events = lambda *a: [e]; real = S.json.dump
+    def dump(o, f, **k):
+        if "briefs" in getattr(f, "name", ""): threading.Thread(target=ix.forget, args=("m1",)).start(); time.sleep(.3)
+        return real(o, f, **k)
+    S.json.dump = dump
+    try: S.build_brief(ix, "e1")
+    finally: S.json.dump = real
+    time.sleep(.5); assert not os.path.exists(p.store + "/briefs/e1.json"), "the brief of the forgotten meeting is there"
+@test
+def missing_recording_gets_no_other_recap():
+    p = prof(); ix = index(p); os.makedirs(p.store + "/live"); open(p.store + "/live/2026-12-26_100000.jsonl", "w").write('{"speaker": "me", "text": "hello"}\n'); S.llm_struct = lambda *a, **k: {"summary": ["B"], "decisions": [], "my_actions": [], "others_actions": []}
+    assert S.build_recap(ix, "2026-12-26_090000.jsonl").get("error"), "the recap of another meeting"
+@test
+def shorter_document_leaves_no_old_end():
+    ix = index(prof({"gdrive": {}})); it = lambda k: _it(f"gdrive:d:{k}", source="drive", group="gdrive:d", text=f"part {k}")
+    with source("gdrive", lambda *a: [it(0), it(1)]): ix.refresh()
+    with source("gdrive", lambda *a: [it(0)]): ix.refresh()
+    assert len(ix.items) == 1, "the deleted end still answers"
+@test
+def two_files_with_the_same_name():
+    p = prof(); ix = index(p); S.llm_struct = lambda *a, **k: {"understood": "u", "key_points": [], "use_for": "", "text": ""}; fs = []
+    for t in ("first text", "second text"): d = tempfile.mkdtemp(); open(d + "/plan.md", "w").write(t); fs.append(d + "/plan.md")
+    S.ctx_add(ix, "e1", fs[0], ""); l = S.ctx_add(ix, "e1", fs[1], ""); assert len({x["file"] for x in l}) == 2, [x["file"] for x in l]
+
+@test
+def last_week_reaches_to_today():
+    ix = index(prof()); t = date.today(); add(ix, [{"id": "a", "title": "two days ago", "text": "onboarding form decision", "date": (t - timedelta(days=2)).isoformat()}, {"id": "b", "title": "long ago", "text": "onboarding form decision", "date": (t - timedelta(days=30)).isoformat()}])
+    parse_as(intent="other", sources=[], search="onboarding form", people=[], after=(t - timedelta(days=14)).isoformat(), before=(t - timedelta(days=6)).isoformat())
+    assert [x["title"] for x in S.retrieve(ix, "What was decided last week about the onboarding form?")[1]] == ["two days ago"]
+@test
+def it_knows_which_accounts_it_reads():
+    p = prof({"slack": {}}); ix = index(p); add(ix, [{"title": "x"}]); seen = {}
+    def llm(*a, **k): seen["u"] = str(a); return iter(["ok"]) if k.get("stream") else "{}"
+    S.llm = llm; S._health["slack"] = {"id": "slack", "status": "ok"}; list(S.answer(ix, "Which of my accounts do you read?")[0]); assert "Slack: on" in seen["u"] and "Gmail (opt-in): off" in seen["u"], seen["u"][-600:]
+@test
+def unplanned_call_is_not_the_next_meeting():
+    p = prof(calendar={"demo_events": "x"}); _briefs(p, [("later", 20)]); now = datetime.now().astimezone(); assert S._brief_for_time(p, now) is None; assert S._brief_for_time(p, now + timedelta(minutes=15))["event_id"] == "later"; assert S._brief_for_time(p, now + timedelta(minutes=50))["event_id"] == "later"
 
 @contextlib.contextmanager
 def server(p, ix=None):

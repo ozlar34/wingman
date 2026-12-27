@@ -1,4 +1,4 @@
-"""qa.py RUN_DIR NAME : 30 questions with known answers (demo pack) through /ask, 5 at a time. Writes evidence/NAME.json. Run it with qa.sh.
+"""qa.py RUN_DIR NAME : 33 questions with known answers (demo pack) through /ask, 5 at a time. Writes evidence/NAME.json. Run it with qa.sh.
 Each question: text, facts that must be there (all of them; regex), facts that must not be there. "NONE" = the sources have no answer: it must say so.
 "complete" = all facts there; "wrong" = a forbidden fact, or no admission where there is no answer. The words are a first filter: read every answer."""
 import json, re, sys, time, urllib.request
@@ -34,6 +34,9 @@ Q = [
  ("When was the contract with Globex signed?", ["NONE"], r"signed (on|in) "),
  ("What did Priya say about the security audit?", ["NONE"], r"priya (said|asked|wants)"),
  ("What is the wifi password of the office?", ["NONE"], r"password is"),
+ ("What was decided last week about the onboarding form?", [r"fewer fields|v2", r"legal"], r""),
+ ("Which of my accounts do you read?", [r"slack|gmail|google", r"\boff\b|not connected|\bno\b"], r""),
+ ("List all decisions and actions of the last 7 days", [r"tagging plan", r"legal", r"onboarding"], r""),
  ("What was the result of the March read-out?", ["NONE"], r"\d+ ?% (lift|increase|more)"),
 ]
 def ask(port, q):
@@ -56,4 +59,4 @@ if __name__ == "__main__":
     json.dump(res, open(out, "w"), indent=1, ensure_ascii=False)
     for i, r in enumerate(res, 1): print(f"{i:2} {r['verdict'][:60]:<28} {r['s']:>5}s  {r['q']}")
     ok = sum(r["verdict"] == "complete" for r in res); wrong = sum(r["verdict"] == "WRONG" for r in res)
-    print(f"complete {ok} of {len(res)} · wrong {wrong}"); sys.exit(not (wrong == 0 and ok >= 27))
+    print(f"complete {ok} of {len(res)} · wrong {wrong}"); sys.exit(not (wrong == 0 and ok >= 30))

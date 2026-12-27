@@ -133,7 +133,8 @@ final class Segmenter {
   /// Stop: write what is still open (a sentence that is being said, or one that waits for more), then call `done`.
   func finish(_ done: @escaping () -> Void) {
     queue.async {
-      if self.inSpeech || self.held != nil { self.seg += self.chunk }; self.chunk = []
+      if !self.chunk.isEmpty { let c = self.chunk + [Float](repeating: 0, count: max(0, 4096 - self.chunk.count)); self.chunk = []; self.process(c) }      // the last part of a block: a short "No" can be in it
+      if self.inSpeech && self.seg.count < 16000 { self.seg += [Float](repeating: 0, count: 16000 - self.seg.count) }       // the speech model needs some length
       let sem = DispatchSemaphore(value: 0)
       Task { defer { sem.signal() }
         if let h = self.held { self.held = nil; self.seg = []; self.commit(h.text, h.raw) } else if self.inSpeech { self.inSpeech = false; await self.emit() } }
@@ -431,7 +432,7 @@ final class SystemTap {
   private var lineNo = 0
   private func commitMine(_ x: Mine, _ k: Talk) {
     let mine = tokens(x.text), h = hard(x.text)
-    for (at, o, their) in k.recentOthers where Date().timeIntervalSince(at) < 20 && !x.words.isEmpty && h.isSubset(of: their) && hard(their.joined(separator: " ")).intersection(Self.turns).isSubset(of: h) && Self.sameOrder(mine, their) && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
+    for (at, o, their) in k.recentOthers where Date().timeIntervalSince(at) < 20 && !x.words.isEmpty && h == hard(their.joined(separator: " ")) && Self.sameOrder(mine, their) && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
     commit(x.line, x.text, k)
   }
   private func commit(_ l0: [String: Any], _ text: String, _ k: Talk) {

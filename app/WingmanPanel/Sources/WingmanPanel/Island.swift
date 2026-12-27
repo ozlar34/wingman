@@ -261,6 +261,9 @@ struct IslandView: View {
     let named = all.filter { m.answer.contains("S\($0.0 + 1)]") || m.answer.contains("S\($0.0 + 1),") }, rest = all.filter { x in !named.contains { $0.0 == x.0 } }
     return (named + rest).prefix(6).sorted { $0.0 < $1.0 }
   }
+  /// A long answer gets a higher window. What is still below the edge fades out, so it is clear that you can scroll.
+  var sheetH: CGFloat { m.answer.count > 420 ? 500 : 330 }
+  var fades: Bool { m.answer.count > 850 || m.answer.filter { $0 == "\n" }.count > 14 }
   var sheet: some View {
     HStack(alignment: .top, spacing: 12) {
       VStack(alignment: .leading, spacing: 7) {
@@ -276,7 +279,7 @@ struct IslandView: View {
           .transition(.offset(y: 8).combined(with: .opacity))
         }
         Spacer(minLength: 0)
-      }.frame(width: 240, height: 330, alignment: .topLeading).clipped()
+      }.frame(width: 240, height: sheetH, alignment: .topLeading).clipped()
       VStack(alignment: .leading, spacing: 0) {
         Text(m.question.isEmpty ? " " : "“\(m.question)”").font(.system(size: 12)).foregroundColor(C3).lineLimit(2).padding(.bottom, 8)
         ScrollView {
@@ -284,6 +287,7 @@ struct IslandView: View {
           Text((try? AttributedString(markdown: fact.rest, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(fact.rest))
             .font(.system(size: 15.5)).foregroundColor(C1).lineSpacing(3.5).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: fades ? 0.88 : 1), .init(color: fades ? .clear : .black, location: 1)], startPoint: .top, endPoint: .bottom))
         if !live.nextQ.isEmpty {
           Group {
             HStack(spacing: 8) {
@@ -313,7 +317,7 @@ struct IslandView: View {
         }
         Text(m.status).font(.system(size: 10.5, design: .monospaced)).foregroundColor(C4).padding(.top, 8)
       }
-      .padding(.horizontal, 16).padding(.vertical, 14).frame(width: 500, height: 330, alignment: .topLeading)
+      .padding(.horizontal, 16).padding(.vertical, 14).frame(width: 500, height: sheetH, alignment: .topLeading)
       .background(BG_PANE).clipShape(RoundedRectangle(cornerRadius: 11))
     }
     .padding(12).frame(width: 780, height: 354)
