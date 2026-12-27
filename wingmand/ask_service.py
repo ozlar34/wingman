@@ -488,23 +488,35 @@ def src_imap(prof, cfg, since):
     return out
 
 LOCAL_EXT = (".md", ".markdown", ".txt", ".org", ".docx", ".pptx", ".pdf")
+def local_files(cfg):
+    """All readable files of the configured folders. Raises when a folder cannot be read (for example a network drive that is not there), so nothing is taken for deleted by mistake."""
+    skip = {x.strip().strip("/") for x in str(cfg.get("exclude", "")).split(",") if x.strip()}; out = []
+    def fail(e): raise e
+    for root_ in [os.path.expanduser(p.strip()).rstrip("/") for p in str(cfg.get("paths", "")).split(",") if p.strip()]:
+        ok = []; t = threading.Thread(target=lambda: ok.append(os.path.isdir(root_) and bool(os.listdir(root_))), daemon=True); t.start(); t.join(15)   # a dead network drive can hang
+        if not ok or not ok[0]: raise RuntimeError("folder not reachable or empty: " + root_)
+        for dp_, dirs, files in os.walk(root_, onerror=fail):
+            rel = os.path.relpath(dp_, root_); rel = "" if rel == "." else rel + "/"
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("node_modules", "__pycache__") and x not in skip and rel + x not in skip]
+            out += [os.path.join(dp_, fn) for fn in files if fn.lower().endswith(LOCAL_EXT) and not fn.startswith(".") and fn not in skip and rel + fn not in skip]
+    return out
+
 def src_local_folder(prof, cfg, since):
-    """Notes and documents in local folders (Obsidian vault, Markdown notes, exported docs). Hidden folders are skipped."""
+    """Notes and documents in local folders (Obsidian vault, Markdown notes, exported docs). Hidden folders and `exclude` are skipped: a name counts anywhere, a path only at that place."""
     out = []; n = 0; cutoff = datetime.fromisoformat(since).timestamp()
-    for root_ in [os.path.expanduser(p.strip()) for p in str(cfg.get("paths", "")).split(",") if p.strip()]:
-        for dp_, dirs, files in os.walk(root_):
-            dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("node_modules", "__pycache__")]
-            for fn in files:
-                p = os.path.join(dp_, fn)
-                if not fn.lower().endswith(LOCAL_EXT) or os.path.getmtime(p) < cutoff: continue
-                n += 1
-                if n > int(cfg.get("max_files", 2000)): return out
-                try: txt = file_text(p, 12000) if fn.lower().endswith((".docx", ".pptx", ".pdf")) else open(p, errors="ignore").read()[:12000]
-                except Exception: continue
-                d = datetime.fromtimestamp(os.path.getmtime(p)).date().isoformat(); title = os.path.splitext(fn)[0]
-                for k in range(0, max(1, len(txt)), 2000):
-                    out.append(dict(id=f"local:{hashlib.sha1(p.encode()).hexdigest()[:16]}:{k}", source="notes", date=d, title=title, head=f"Note · {title} ({d})",
-                                    text=txt[k:k + 2200], group=f"local:{p}", people="", n_people=0, url="file://" + urllib.parse.quote(p)))
+    for p in local_files(cfg):
+        try: mt = os.path.getmtime(p)
+        except FileNotFoundError: continue
+        if mt < cutoff: continue
+        n += 1
+        if n > int(cfg.get("max_files", 2000)): return out
+        fn = os.path.basename(p)
+        try: txt = file_text(p, 12000) if fn.lower().endswith((".docx", ".pptx", ".pdf")) else open(p, errors="ignore").read()[:12000]
+        except Exception: continue
+        d = datetime.fromtimestamp(mt).date().isoformat(); title = os.path.splitext(fn)[0]
+        for k in range(0, max(1, len(txt)), 2000):
+            out.append(dict(id=f"local:{hashlib.sha1(p.encode()).hexdigest()[:16]}:{k}", source="notes", date=d, title=title, head=f"Note · {title} ({d})",
+                            text=txt[k:k + 2200], group=f"local:{p}", people="", n_people=0, url="file://" + urllib.parse.quote(p)))
     return out
 
 SOURCES = {"fixtures": src_fixtures, "gdrive": src_gdrive, "confluence": src_confluence, "gmail": src_gmail, "wingman_live": src_wingman_live, "granola_archive": src_granola, "slack": src_slack, "jira": src_jira, "gitlab": src_gitlab, "outlook_mail": src_outlook_mail, "onedrive": src_onedrive, "teams_chat": src_teams_chat, "github": src_github, "imap": src_imap, "local_folder": src_local_folder}
@@ -555,6 +567,7 @@ class Index:
             started = datetime.now(timezone.utc).isoformat()
             try:
                 items = SOURCES[name](self.prof, cfg, since)
+                present = {f"local:{p}" for p in local_files(cfg)} if name == "local_folder" else None
             except Exception as e:
                 self.status["errors"][name] = f"{type(e).__name__}: {e}"[:300]; continue
             self.status["errors"].pop(name, None)
@@ -569,8 +582,13 @@ class Index:
                 with self.db:
                     self.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)",
                         [(it["id"], h, it["source"], it["date"], it["title"], it["head"], it["text"], it["group"], it["people"], it["n_people"], it["url"], E[k].tobytes()) for k, (it, h) in enumerate(new)])
+            if present is not None:         # forget notes that were deleted, moved or excluded, and the old end of a note that got shorter
+                ids = {x["id"] for x in items}; again = {x["group"] for x in items}
+                gone = [(i,) for i, g in self.db.execute("select id, grp from items where source='notes'") if g not in present or (g in again and i not in ids)]
+                with self.db: self.db.executemany("delete from items where id = ?", gone)
+                if gone: self.load(); _cache.clear()          # at once: the other sources can still take minutes
             with self.db: self.db.execute("insert or replace into runs values (?,?)", (name, started))
-            self.status["sources"][name] = {"fetched": len(items), "since": since, "embedded_now": len(new)}
+            self.status["sources"][name] = {**({"forgotten_now": len(gone)} if present is not None else {}), "fetched": len(items), "since": since, "embedded_now": len(new)}
         days = self.prof.p.get("retention_days")
         if days:
             cutoff = (date.today() - timedelta(days=int(days))).isoformat()
@@ -800,6 +818,21 @@ def live_tail(prof, minutes=5, max_chars=4000):
         out.append((prof.user if x.get("speaker") == "me" else (x.get("name") or "Them")) + ": " + x.get("text", ""))
     return "\n".join(out)[-max_chars:]
 
+CAL_Q = re.compile(r"\b(meetings?|calendar|appointments?|agenda|schedules?d?|sessions?|calls?|events?|busy|free|today|tonight|tomorrow|this week|next week|termine?|kalender|besprechung\w*|heute|morgen|toplant\w*|takvim\w*|bugün|yarın)\b", re.I)
+def calendar_source(prof):
+    """The calendar of the next 7 days as one source for a question about meetings."""
+    now = datetime.now().astimezone()
+    try:
+        ev = [e for e in calendar_events(prof, now - timedelta(hours=1), now + timedelta(days=7)) if e.get("status") != "cancelled"]
+        rows = []
+        for e in ev:
+            st, en = (datetime.fromisoformat(e[k]["dateTime"].replace("Z", "+00:00")).astimezone() for k in ("start", "end"))
+            who = [a.get("displayName") or a.get("email", "") for a in e.get("attendees") or [] if not a.get("self") and not a.get("resource")]
+            rows.append(f"- {st:%a %Y-%m-%d %H:%M}-{en:%H:%M} {e.get('summary', '(no title)')[:80]}" + (f" | with {', '.join(who[:6])}" + (f" and {len(who) - 6} more" if len(who) > 6 else "") if who else ""))
+        txt = "\n".join(rows) or "No events with a time in the next 7 days."
+    except Exception as e: txt = f"The calendar could not be read now ({type(e).__name__}). Say so; do not say that there are no meetings."
+    return {"source": "calendar", "title": "Your calendar, next 7 days", "date": f"{now:%Y-%m-%d}", "text": f"Now it is {now:%a %Y-%m-%d %H:%M}. Events with a time, in order (all-day events are not listed):\n{txt}", "url": None}
+
 def answer(ix, q, depth="brief", live=False):
     key = q.strip().lower()
     if key in _cache and time.time() - _cache[key][4] < 600:
@@ -809,6 +842,7 @@ def answer(ix, q, depth="brief", live=False):
         if len(_cache) > 50: _cache.pop(next(iter(_cache)))
     if depth == "deep" and len(srcs) < 14:
         pass
+    if ix.prof.p.get("calendar") and CAL_Q.search(q): srcs = [calendar_source(ix.prof)] + list(srcs); found = True
     note = "" if found else "NOTE: no source matched all filters; these are the closest items.\n"
     ctx = "\n\n".join(f'[S{n + 1}] {x["source"].upper()} · {x["title"]} · {x["date"]}\n{x["text"][:1100]}' for n, x in enumerate(srcs))
     tail = live_tail(ix.prof) if live else ""
@@ -1289,7 +1323,7 @@ CONNECTORS = {
   "imap": {"label": "Other email (IMAP, opt-in)", "fields": [["host", "IMAP server (e.g. imap.mail.me.com)", False], ["port", "Port (empty = 993)", False], ["username", "Username / email", False],
            ["password", "App password", True], ["folders", "Folders (empty = INBOX)", False]],
            "help": "iCloud: appleid.apple.com → App-specific passwords. Fastmail: Settings → Privacy & Security → App passwords. Proton: Proton Mail Bridge. Wingman opens folders read-only."},
-  "local_folder": {"label": "Local folder (notes)", "fields": [["paths", "Folder path(s), comma separated (e.g. ~/Notes, ~/Obsidian)", False]],
+  "local_folder": {"label": "Local folder (notes)", "fields": [["paths", "Folder path(s), comma separated (e.g. ~/Notes, ~/Obsidian)", False], ["exclude", "Leave out, comma separated: a folder or file name anywhere, or a path (e.g. Health, Diary.md, Work/Drafts)", False]],
                    "help": "Markdown, text, Word, PowerPoint and PDF files. Nothing leaves the Mac except snippets used in an answer."},
 }
 CATEGORY = {"anthropic": "Model", "google": "Accounts", "microsoft": "Accounts",
