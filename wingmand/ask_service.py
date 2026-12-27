@@ -252,6 +252,16 @@ def src_confluence(prof, cfg, since):
         start += 50
     return out
 
+def gmail_get(url, headers, params):
+    """Gmail allows a limited number of reads per minute (about 55 threads for a new project): wait and go on, never skip mail silently."""
+    for _ in range(12):
+        r = httpx.get(url, headers=headers, params=params, timeout=40)
+        if r.status_code == 200: return r.json()
+        if r.status_code == 404: return {}          # deleted since it was listed
+        if r.status_code != 429 and not (r.status_code == 403 and re.search("quota|rate", r.text, re.I)): break
+        time.sleep(10)
+    raise RuntimeError(f"Gmail HTTP {r.status_code}: {r.text[:120]}")
+
 def src_gmail(prof, cfg, since):
     """Your Gmail threads since `since` (read-only), without promotions/social. Opt-in."""
     import base64 as b64
@@ -260,11 +270,11 @@ def src_gmail(prof, cfg, since):
     while n < int(cfg.get("max_threads", 300)):
         p = {"q": q, "maxResults": 100}
         if page: p["pageToken"] = page
-        j = httpx.get("https://gmail.googleapis.com/gmail/v1/users/me/threads", headers=H, params=p, timeout=40).json()
+        j = gmail_get("https://gmail.googleapis.com/gmail/v1/users/me/threads", H, p)
         for t in j.get("threads", []):
             n += 1
             if n > int(cfg.get("max_threads", 300)): break
-            th = httpx.get(f"https://gmail.googleapis.com/gmail/v1/users/me/threads/{t['id']}", headers=H, params={"format": "full"}, timeout=40).json()
+            th = gmail_get(f"https://gmail.googleapis.com/gmail/v1/users/me/threads/{t['id']}", H, {"format": "full"})
             msgs = th.get("messages", []); parts = []; subj = ""; d = ""; ppl = set()
             for m in msgs[-6:]:
                 hd = {h["name"].lower(): h["value"] for h in m.get("payload", {}).get("headers", [])}
