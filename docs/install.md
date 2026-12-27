@@ -58,7 +58,7 @@ The app lists its profiles in `~/.config/wingman/listen.json`:
 |---|---|---|
 | Microphone | Your side of the meeting | First listen |
 | System audio recording | The other side (Core Audio tap) | First listen |
-| Accessibility | Speaker names from Meet / Zoom / Teams | First call with names |
+| Device Control and Data Access (older macOS: Accessibility) | Speaker names from Meet / Zoom / Teams | First call with names |
 
 Audio is transcribed on-device and never stored.
 
@@ -90,5 +90,5 @@ rm -rf ~/Applications/Wingman.app "~/Library/Application Support/Wingman"
 |---|---|
 | Ask says "service offline" | `bin/wingman health`; logs in `~/Library/Logs/Wingman/` |
 | A source shows "needs attention" | Settings → Connections → Test; usually an expired token |
-| No speaker names | System Settings → Privacy → Accessibility → Wingman on |
+| No speaker names | System Settings → Privacy & Security → Device Control and Data Access (older macOS: Accessibility) → Wingman on |
 | Service slow after restart | Normal for ~40 s while the embedding model loads |

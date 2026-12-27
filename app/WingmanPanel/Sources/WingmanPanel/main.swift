@@ -705,7 +705,7 @@ struct DemoBackdrop: View {
   @objc func menuToday() { openToday() }
   @objc func recordSpeakerSample() {
     if Listener.blocked { return }
-    guard MeetSpeakers.trusted(prompt: true) else { listenStatus.title = "Listen: allow Accessibility for Wingman first"; return }
+    guard MeetSpeakers.trusted(prompt: true) else { listenStatus.title = "Listen: first allow Device Control and Data Access (before: Accessibility)"; return }
     let dir = (ListenConfig.load().store as NSString).expandingTildeInPath + "/ax-samples"
     var files: [String] = []
     for i in 0..<5 { DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 2) { files.append(self.listener.meet.dump(to: dir)); if files.count == 5 { self.listenStatus.title = "Listen: speaker sample saved (\(files.count) snapshots)" } } }

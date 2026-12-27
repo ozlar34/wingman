@@ -86,7 +86,7 @@ struct SettingsView: View {
         Menu { Button("Same as the Mac") { s.pickMic("") }; Divider(); ForEach(s.mics, id: \.uid) { d in Button(d.name) { s.pickMic(d.uid) } } } label: {
           Text(s.micLabel).font(.system(size: 12, weight: .medium)).foregroundColor(C1) }
           .menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 10).padding(.vertical, 5).background(BG_WELL).clipShape(RoundedRectangle(cornerRadius: 9)) }
-      row("Speaker names", s.names ? "Allowed. Wingman reads who is speaking in the call window" : "Optional. macOS calls this Accessibility") {
+      row("Speaker names", s.names ? "Allowed. Wingman reads who is speaking in the call window" : "Optional. In macOS: Device Control and Data Access (before: Accessibility)") {
         if s.names { Text("On").font(.system(size: 12, weight: .medium)).foregroundColor(C3) }
         else { Button(action: { _ = MeetSpeakers.trusted(prompt: true) }) { Text("Allow").font(.system(size: 12, weight: .medium)).foregroundColor(C1).padding(.horizontal, 10).padding(.vertical, 5).background(BG_ACTIVE).clipShape(RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain).focusable(false) } }
       row("Speech model", !s.speechNote.isEmpty ? s.speechNote : s.speech == "nano" ? "Fewer mistakes. Does not use your word list" : "Fastest. Uses your word list") {
