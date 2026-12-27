@@ -185,7 +185,7 @@ struct DemoBackdrop: View {
   }
   func escape() {
     if live.showContext { closeContext() }
-    else if live.showToday { withAnimation(live.spring()) { live.showToday = false }; settle() }
+    else if live.showToday { TodayModel.shared.making = []; withAnimation(live.spring()) { live.showToday = false }; settle() }
     else if live.showSettings { withAnimation(live.spring()) { live.showSettings = false }; rebuildListenMode(); settle() }
     else if live.phase == .landed { set(.idle); settle() }
     else if live.phase == .pre && !live.started.isEmpty { live.started = ""; set(.idle); settle() }
@@ -199,7 +199,7 @@ struct DemoBackdrop: View {
   var startedAt = Date.distantPast
   func dropOldPill() {
     guard live.phase == .pre, !live.showBrief, !live.showToday, !live.showSettings, !live.showContext else { return }
-    let old = !live.started.isEmpty ? -startedAt.timeIntervalSinceNow > 5 * 60 : (live.brief?.startDate?.timeIntervalSinceNow ?? 0) < -2 * 60
+    let old = !live.started.isEmpty ? -startedAt.timeIntervalSinceNow > 5 * 60 : (live.brief?.startDate?.timeIntervalSinceNow ?? 0) < -5 * 60
     if old { live.started = ""; set(.idle); hideIfIdle() }
   }
   var sheetOpen: Bool { live.phase == .asked || m.manual }
@@ -220,14 +220,16 @@ struct DemoBackdrop: View {
   func set(_ p: Phase) { withAnimation(live.spring()) { live.phase = p } }
 
   // ----- hotkey: one key -----
+  func openAsk() { m.manual = true; m.asked = false; m.question = ""; m.answer = ""; m.sources = []; surface(key: true) }
   func hotkey() {
     switch live.phase {
     case .pre where !live.started.isEmpty: live.started = ""; toggleListen()
-    case .pre: withAnimation(live.spring()) { live.showBrief.toggle() }; surface(key: true)
+    case .pre where !live.showBrief: withAnimation(live.spring()) { live.showBrief = true }; surface(key: true)
+    case .pre: withAnimation(live.spring()) { live.showBrief = false; live.phase = .idle }; openAsk()      // the brief is open: the same key goes on to the question field
     case .idle:
       if let b = live.brief, !dismissedBriefs.contains(b.event_id ?? ""), !m.manual, briefIsCurrent {   // closed with Esc: from then on the key opens Ask
         set(.pre); withAnimation(live.spring()) { live.showBrief = true }; surface(key: true); return }
-      if panel.isVisible && m.manual { close() } else { m.manual = true; m.asked = false; m.question = ""; m.answer = ""; m.sources = []; surface(key: true) }
+      if panel.isVisible && m.manual { close() } else { openAsk() }
     case .listening: m.manual = true; m.asked = false; m.question = ""; m.answer = ""; m.sources = []; set(.idle); surface(key: true)
     case .ghost: takeGhost()
     case .asked: surface(key: true)
@@ -311,7 +313,7 @@ struct DemoBackdrop: View {
     default: openToday()
     }
   }
-  func closeOverlays() { live.showBrief = false; live.showSettings = false; live.showContext = false; live.showToday = false; m.manual = false }
+  func closeOverlays() { TodayModel.shared.making = []; live.showBrief = false; live.showSettings = false; live.showContext = false; live.showToday = false; m.manual = false }
   func openToday() {
     let t = TodayModel.shared; t.ports = profiles.isEmpty ? [m.port] : profiles.map { String($0.port) }
     t.openBrief = { [weak self] e, p in self?.openBrief(e, p) }; t.openRecap = { [weak self] r, p in self?.openRecap(r, p) }; t.copyDraft = { [weak self] a, p in self?.copyDraft(a, p) }
@@ -323,7 +325,7 @@ struct DemoBackdrop: View {
     URLSession.shared.dataTask(with: u) { d, _, _ in
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
-        self.closeOverlays(); self.live.brief = b; self.dismissedBriefs.remove(b.event_id ?? ""); self.set(.pre)
+        self.closeOverlays(); self.live.brief = b; self.dismissedBriefs.remove(b.event_id ?? ""); if !self.listener.active { self.live.started = ""; self.set(.pre) }
         withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: true)
       }
     }.resume()
@@ -350,40 +352,50 @@ struct DemoBackdrop: View {
   }
 
   // ----- brief -----
+  var meetingBrief: Brief?                // of the meeting Wingman listens to
   var dismissedBriefs: Set<String> = []   // closed with Esc
   var briefIsCurrent: Bool { guard let d = live.brief?.startDate else { return false }; let s = d.timeIntervalSinceNow; return s < 20 * 60 && s > -120 * 60 }
   func refreshBrief() {
     let ev = ProcessInfo.processInfo.environment["WINGMAN_DEMO_EVENT"].map { "?event=" + $0 } ?? ""
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(m.port)/brief" + ev)!) { d, _, _ in
-      guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
+      guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d) else { return }
+      guard b.event_id != nil, b.error == nil else {      // no brief any more: forgotten, turned off or cancelled
+        DispatchQueue.main.async { self.live.next = ""; if !self.listener.active && !self.live.showBrief && !self.live.showToday { self.live.brief = nil; if self.live.phase == .pre && self.live.started.isEmpty { self.set(.idle); self.hideIfIdle() } } }
+        return
+      }
       DispatchQueue.main.async {
-        guard !self.listener.active else { return }      // while listening the brief is the one of this meeting (briefForNow)
+        if self.listener.active {      // while listening: only say that the next meeting comes
+          if let s = b.startDate?.timeIntervalSinceNow, s > -60, s < 10 * 60, b.event_id != self.meetingBrief?.event_id, let t = b.title { self.live.next = "Next: \(t) " + (s < 60 ? "now" : "in \(Int(s / 60)) min") } else { self.live.next = "" }
+          return
+        }
+        self.live.next = ""
+        if self.live.showBrief && self.live.brief?.event_id != b.event_id { return }      // another brief is open on the screen
         self.live.brief = b
         if (prefs.object(forKey: "showBriefPill") as? Bool ?? true) && self.live.phase == .idle && !self.m.manual && self.briefIsCurrent && !self.dismissedBriefs.contains(b.event_id ?? ""),
-           let s = b.startDate?.timeIntervalSinceNow, s > 0 { self.set(.pre); self.surface(key: false) }   // the pill only, never steals focus
+           let s = b.startDate?.timeIntervalSinceNow, s > -5 * 60 { self.set(.pre); self.surface(key: false) }   // the pill only, never steals focus
       }
     }.resume()
   }
   /// At Start: the brief of the meeting that is running now, not of the next one. None = no brief, never a wrong one.
+  /// It is also kept apart from the brief on the screen: Today can show the brief of another meeting while Wingman listens.
   func briefForNow() {
-    let port = m.port
+    let port = m.port; meetingBrief = nil
     func json(_ path: String, _ done: @escaping (Data?) -> Void) { URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)\(path)")!) { d, _, _ in DispatchQueue.main.async { done(d) } }.resume() }
     json("/now") { d in
       let id = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["id"] as? String
       guard let id, id.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil else {
-        if let s = self.live.brief?.startDate?.timeIntervalSinceNow, abs(s) < 10 * 60 { return }; self.live.brief = nil; return }
-      if self.live.brief?.event_id == id { return }
+        if let s = self.live.brief?.startDate?.timeIntervalSinceNow, abs(s) < 10 * 60 { self.meetingBrief = self.live.brief; return }; self.live.brief = nil; return }
+      if self.live.brief?.event_id == id { self.meetingBrief = self.live.brief; return }
       self.live.brief = nil
-      json("/brief?event=" + id) { d in if let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }), b.event_id == id, b.error == nil { self.live.brief = b } }
+      json("/brief?event=" + id) { d in if let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }), b.event_id == id, b.error == nil, self.listener.active { self.live.brief = b; self.meetingBrief = b } }
     }
   }
-  func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 }) }
-  // A ready answer is only safe when it is really the same question: nearly all words equal, and no gaps like "[date]" in it.
-  func preparedMatch(_ text: String) -> BriefQ? {
-    let w = words(text).subtracting(words(userName)); guard !w.isEmpty else { return nil }
-    return (live.brief?.likely_questions ?? []).filter { !$0.say.contains("[") }
-      .map { q in let p = words(q.q).subtracting(words(userName)), n = p.intersection(w).count; return (q, n < 2 ? 0 : Double(n) / Double(max(w.count, p.count))) }
-      .filter { $0.1 >= 0.8 }.max { $0.1 < $1.1 }?.0
+  func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { !Self.filler.contains($0) }) }
+  static let filler = Set("a an the can could would will you your please so and okay ok well just me us tell i we do does is are of to in for on at".split(separator: " ").map(String.init))
+  // A ready answer is only safe when it is really the same question: every word that carries meaning is equal (also "not", "why" and numbers), and no gaps like "[date]" in it.
+  func preparedMatch(_ text: String, _ b: Brief?) -> BriefQ? {
+    let w = words(text).subtracting(words(userName)); guard w.count >= 2 else { return nil }
+    return (b?.likely_questions ?? []).first { !$0.say.contains("[") && words($0.q).subtracting(words(userName)) == w }
   }
   func sayPrepared(_ q: BriefQ) {
     withAnimation(live.spring()) { live.showBrief = false }
@@ -412,7 +424,7 @@ struct DemoBackdrop: View {
       lastTrigger = Date(); answering = false; live.doBank(14); event("asked_trigger")
       m.question = text; m.depth = "say"; m.live = true; m.asked = true; live.nextQ = ""; live.nextReady = false
       set(.asked); surface(key: false)
-      if let p = preparedMatch(text) { m.show(text, p.say, []); m.status = "prepared in the brief · instant"; afterAnswer() } else { m.ask() }
+      if let p = preparedMatch(text, meetingBrief) { m.show(text, p.say, []); m.status = "prepared in the brief · instant"; afterAnswer() } else { m.ask() }
     } else if s >= 0.5, live.phase == .listening || live.phase == .folded {   // also when the last answer is folded
       live.doBank(9); live.ghostKind = "question"; event("question_shown"); withAnimation(live.spring()) { live.ghost = text; live.phase = .ghost }
       ghostTimer?.invalidate(); ghostTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { _ in MainActor.assumeIsolated { if self.live.phase == .ghost { self.set(.listening) } } }
@@ -421,10 +433,10 @@ struct DemoBackdrop: View {
   // topic pointers (only when a brief exists): one per item per meeting, high confidence only
   var shownPointers: Set<String> = []
   func checkPointer(_ text: String) {
-    guard live.phase == .listening, live.brief != nil, text.split(separator: " ").count >= 6 else { return }
+    guard live.phase == .listening, meetingBrief != nil, text.split(separator: " ").count >= 6 else { return }
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/pointer")!); req.httpMethod = "POST"; req.timeoutInterval = 10
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "event_id": live.brief?.event_id ?? ""])
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "event_id": meetingBrief?.event_id ?? ""])
     URLSession.shared.dataTask(with: req) { d, _, _ in
       guard let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let it = j["item"] as? [String: Any],
             let title = it["title"] as? String, let detail = it["detail"] as? String else { return }
@@ -509,7 +521,7 @@ struct DemoBackdrop: View {
     req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["file": file])
     URLSession.shared.dataTask(with: req) { d, _, _ in
       let r = d.flatMap { try? JSONDecoder().decode(Recap.self, from: $0) }
-      DispatchQueue.main.async { withAnimation(self.live.spring()) { self.live.recap = r?.error == nil ? r : nil; self.live.recapping = false
+      DispatchQueue.main.async { guard self.lastRecap == file else { return }; withAnimation(self.live.spring()) { self.live.recap = r?.error == nil ? r : nil; self.live.recapping = false
         self.live.recapError = r == nil ? "Wingman's service does not reply." : r?.error ?? "" } }
     }.resume()
   }
@@ -671,7 +683,7 @@ struct DemoBackdrop: View {
       URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(p.port)/connections")!) { d, _, _ in
         let l = d.flatMap { try? JSONDecoder().decode(ConnList.self, from: $0) }
         DispatchQueue.main.async {
-          self.attention[p.name] = (l?.connections ?? []).filter { $0.connected && $0.status == "down" }.map { $0.label }
+          self.attention[p.name] = (l?.connections ?? []).filter { $0.connected && ($0.status == "down" || $0.status == "partial") }.map { $0.label }
           let all = self.attention.flatMap { k, v in v.map { "\($0) (\(k))" } }
           self.live.attention = l == nil ? "Wingman's service does not reply" : all.isEmpty ? "" : "Needs attention: " + all.joined(separator: ", ")
           self.attentionItem.title = all.isEmpty ? "Connections: all ok" : "⚠︎ Needs attention: " + all.joined(separator: ", ")

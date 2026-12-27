@@ -48,7 +48,11 @@ actor Transcriber {
   var asr: AsrManager?; var nano: NanoEngine?; var vad: VadManager?; var fixes: [VocabFile.Fix] = []
   private(set) var note = ""     // why the chosen model is not in use
   var model: SpeechModel { nano != nil ? .nano : .parakeet }
-  func load(vocabFile: String?) async throws {
+  private var loading: Task<Void, Error>?
+  func load(vocabFile: String?) async throws {      // one at a time: Stop and Start again while the model still loads
+    let before = loading; let t = Task { _ = try? await before?.value; try await self.doLoad(vocabFile) }; loading = t; try await t.value
+  }
+  private func doLoad(_ vocabFile: String?) async throws {
     if vad == nil { vad = try await VadManager(config: VadConfig(defaultThreshold: 0.6)) }
     // Never wait for a download at the start of a meeting: without a ready Nano, Parakeet listens.
     note = ""
@@ -160,7 +164,7 @@ final class SystemTap {
   private let q = DispatchQueue(label: "wingman.tap"); private var fmt: AVAudioFormat?   // fmt is used on q only
   private var onRate: OnChange?; private var onOutput: OnChange?; private var clockUID = ""; private var onBuffer: ((AVAudioPCMBuffer) -> Void)?
   func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
-    stop(); self.onBuffer = onBuffer; try open()
+    stop(); self.onBuffer = onBuffer; failed = true; try open(); failed = false
     // another output device (AirPods connected or gone): the clock device changes, so build the tap again
     let b: OnChange = { [weak self] _, _ in self?.reopen() }
     var a = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
@@ -170,12 +174,14 @@ final class SystemTap {
     if let b = onOutput { var a = Self.address(kAudioHardwarePropertyDefaultOutputDevice); AudioObjectRemovePropertyListenerBlock(Self.system, &a, .main, b); onOutput = nil }
     onBuffer = nil; close()
   }
+  private(set) var failed = false      // the sound of the others cannot be opened now
   func restart() { guard onBuffer != nil else { return }; close(); reopen() }
   // Right after a change the new device is often not ready: try again.
   private func reopen(_ tries: Int = 5) {
     guard onBuffer != nil, procID == nil || Self.outputUID() != clockUID else { return }
     close()
-    do { try open() } catch {
+    do { try open(); failed = false } catch {
+      failed = tries <= 1 || failed
       FileHandle.standardError.write("tap restart failed: \(error.localizedDescription)\n".data(using: .utf8)!)
       if tries > 1 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.reopen(tries - 1) } }
     }
@@ -241,14 +247,17 @@ final class SystemTap {
 @MainActor final class Listener {
   let tr = Transcriber(); let tap = SystemTap()
   let sysConv = Converter16k()
-  var me: Segmenter?; var others: Segmenter?; var out: FileHandle?; var outPath = ""
-  var running = false; var status = "idle"; var recentOthers: [(Date, Set<String>)] = []
+  var me: Segmenter?; var others: Segmenter?; var outPath: String { talk.path }
+  /// One recording. The last words of a meeting are still written here when the next one has started.
+  final class Talk { var path = "", out: FileHandle?, recentOthers: [(Date, Set<String>, Set<String>)] = [], waiting: [Mine] = [], live = true }
+  private var talk = Talk()
+  var running = false; var status = "idle"
   var onStatus: ((String) -> Void)?
   /// What does not work now, in plain words; "" = all well. Shown in the window, because the menu can be hidden.
   var onIssue: ((String) -> Void)?
   private var issues: [String: String] = [:]
   private func issue(_ k: String, _ t: String?) { guard issues[k] != t else { return }; issues[k] = t; onIssue?(["model", "mic", "others"].compactMap { issues[$0] }.joined(separator: " · ")) }
-  private(set) var starting = false; private var closing = false
+  private(set) var starting = false; private var startNo = 0
   var active: Bool { running || starting }     // from the moment of Start, also while the speech model loads
   var feed: (me: String, others: String)?      // dev: two sound files instead of the microphone and the meeting sound
   var onLine: ((String, String) -> Void)?
@@ -269,22 +278,22 @@ final class SystemTap {
   static let blocked = ProcessInfo.processInfo.environment["WINGMAN_NO_LISTEN"] == "1"
   func start() async {
     guard !Self.blocked || feed != nil, !active else { return }
-    starting = true; defer { starting = false }; issues = [:]; onIssue?("")
-    while closing { try? await Task.sleep(nanoseconds: 50_000_000) }     // the last meeting is still being written
+    starting = true; startNo += 1; let no = startNo; defer { if no == startNo { starting = false } }; issues = [:]; onIssue?("")
     var cfg = ListenConfig.load()
     if let p = profile { cfg.store = p.store; cfg.vocabulary_file = p.vocabulary_file }
     let dir = (cfg.store as NSString).expandingTildeInPath + "/live"
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HHmmss"
-    let path = "\(dir)/\(f.string(from: Date())).jsonl"
+    var path = "\(dir)/\(f.string(from: Date())).jsonl"
+    while FileManager.default.fileExists(atPath: path) { try? await Task.sleep(nanoseconds: 200_000_000); path = "\(dir)/\(f.string(from: Date())).jsonl" }      // never over another meeting
     if feed == nil, await !AVCaptureDevice.requestAccess(for: .audio) { set("microphone not allowed"); issue("mic", "microphone not allowed: System Settings, Privacy") }   // wait for the answer: a mic started before it stays silent
-    guard starting else { return }      // Stop was pressed during the question of macOS
-    outPath = path; recentOthers = []
-    FileManager.default.createFile(atPath: outPath, contents: nil); out = FileHandle(forWritingAtPath: outPath)
-    if out == nil { issue("model", "cannot write the transcript") }
+    guard starting, no == startNo else { return }      // Stop was pressed during the question of macOS
+    let k = Talk(); k.path = path; talk = k
+    FileManager.default.createFile(atPath: path, contents: nil); k.out = FileHandle(forWritingAtPath: path)
+    if k.out == nil { issue("model", "cannot write the transcript") }
     let t0 = Date()
-    me = Segmenter(speaker: "me", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l) } }
-    others = Segmenter(speaker: "others", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l) } }
+    me = Segmenter(speaker: "me", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l, k) } }
+    others = Segmenter(speaker: "others", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l, k) } }
     me?.onStart = { [weak self] in DispatchQueue.main.async { self?.onSpeechStart?("me") } }
     // Hear first, load then: loading the model takes seconds (the first time minutes), and what is said meanwhile must not be lost.
     running = true; set("loading models…")
@@ -298,14 +307,14 @@ final class SystemTap {
     startGuard(); onMic?(); await load(cfg.vocabulary_file)
   }
   private func load(_ vocab: String?) async {
-    let mine = [me, others].compactMap { $0 }
-    let slow = Task { @MainActor in try? await Task.sleep(nanoseconds: 2_500_000_000); if !Task.isCancelled { issue("model", "getting ready, your words are kept") } }
+    let mine = [me, others].compactMap { $0 }, k = talk
+    let slow = Task { @MainActor in try? await Task.sleep(nanoseconds: 2_500_000_000); if !Task.isCancelled && k.live { issue("model", "getting ready, your words are kept") } }
     do {
-      try await tr.load(vocabFile: vocab); slow.cancel(); issue("model", out == nil ? "cannot write the transcript" : nil)
+      try await tr.load(vocabFile: vocab); slow.cancel(); if k.live { issue("model", k.out == nil ? "cannot write the transcript" : nil) }
       let used = await tr.model, note = await tr.note; asrName = used.rawValue; mine.forEach { $0.open() }
-      if running { set("listening · " + (note.isEmpty ? used.label : note)) }
+      if running && k.live { set("listening · " + (note.isEmpty ? used.label : note)) }
     } catch {
-      slow.cancel(); mine.forEach { $0.open() }; let why = error.localizedDescription
+      slow.cancel(); mine.forEach { $0.open() }; guard k.live else { return }; let why = error.localizedDescription
       stop { [weak self] _ in self?.set("model load failed: \(why)"); self?.issue("model", "the speech model did not load") }
     }
   }
@@ -354,7 +363,9 @@ final class SystemTap {
     guard running else { return }
     let now = Date()
     if micAt > micTry { micWait = 4; if issues["mic"] != nil && now.timeIntervalSince(micAt) < 2 { issue("mic", nil) } }
-    if sysAt > sysTry, issues["others"] != nil { issue("others", nil) }
+    if tap.failed { issue("others", "cannot hear the others") }
+    else if sysAt > sysTry { issue("others", nil) }
+    else if now.timeIntervalSince(sysAt) > 30, issues["others"] == nil { issue("others", "no sound from the others") }      // in a call the sound output always runs
     if now.timeIntervalSince(micAt) > 12, issues["mic"] == nil { issue("mic", "no sound from the microphone") }
     if sysAt > sysTry { sysWait = 2 }
     if now.timeIntervalSince(max(micAt, micTry)) > micWait { micTry = now; micWait = min(10, micWait * 2); log("no microphone data: restart"); restartMic() }
@@ -378,46 +389,55 @@ final class SystemTap {
   }
   /// Ends the capture at once. `done(file)` comes when the last words are written ("" = nothing was recorded).
   func stop(_ done: @escaping (String) -> Void = { _ in }) {
-    guard running else { starting = false; set("stopped"); done(""); return }
+    starting = false; startNo += 1
+    guard running else { set("stopped"); done(""); return }
     guardTimer?.invalidate(); guardTimer = nil; feedTimers.forEach { $0.cancel() }; feedTimers = []
-    macMic?.stop(); macMic = nil; tap.stop(); running = false; closing = true; set("writing the last words…"); let file = outPath
-    let g = DispatchGroup(); for s in [me, others].compactMap({ $0 }) { g.enter(); s.finish { g.leave() } }
+    macMic?.stop(); macMic = nil; tap.stop(); running = false; set("writing the last words…"); let k = talk, file = k.path; k.live = false; issues = [:]; onIssue?("")
+    let segs = [me, others].compactMap { $0 }; me = nil; others = nil
+    let g = DispatchGroup(); for s in segs { g.enter(); s.finish { g.leave() } }
     g.notify(queue: .main) { MainActor.assumeIsolated {      // the lines of `finish` are in the main queue before this
-      let w = self.waiting; self.waiting = []; for x in w { self.commitMine(x) }
-      self.meet.stop(); self.out?.closeFile(); self.out = nil; self.me = nil; self.others = nil; self.closing = false; self.issues = [:]; self.onIssue?(""); self.set("stopped · \(file)"); done((file as NSString).lastPathComponent)
+      let w = k.waiting; k.waiting = []; for x in w { self.commitMine(x, k) }
+      k.out?.closeFile(); k.out = nil; if !self.active { self.meet.stop(); self.set("stopped · \(file)") }; done((file as NSString).lastPathComponent)
     } }
   }
   private func set(_ s: String) { status = s; onStatus?(s) }
   private func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 }) }
-  private func write(_ l: [String: Any]) {
+  /// Short, but a decision: never dropped as a fragment.
+  private static let decisive = Set("yes yeah yep no nope not never agreed agree approved approve ok okay sure correct right exactly deal done confirmed rejected stop wait today tomorrow monday tuesday wednesday thursday friday changes ja nein genau einverstanden".split(separator: " ").map(String.init))
+  private static let turns = Set("no not never none nothing cannot without don won can isn aren doesn didn shouldn wouldn nicht kein keine nie".split(separator: " ").map(String.init))
+  private func tokens(_ t: String) -> [String] { t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }
+  /// The same sentence through the loudspeaker? Not when a "not" or a number is in only one of the two.
+  private func hard(_ t: String) -> Set<String> { Set(tokens(t).filter { Self.turns.contains($0) || $0.contains(where: \.isNumber) }) }
+  private func write(_ l: [String: Any], _ k: Talk) {
     let text = l["text"] as? String ?? ""; let w = words(text)
-    if text.split(separator: " ").count < 3 && !text.contains("?") { return }      // drop fragments ("Peace.", "It's it")
-    if (l["speaker"] as? String) == "others" { recentOthers.append((Date(), w)); recentOthers = recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
+    if text.split(separator: " ").count < 3 && !text.contains("?") && !tokens(text).contains(where: { Self.decisive.contains($0) || $0.contains(where: \.isNumber) }) { return }      // drop fragments ("Peace.", "It's it")
+    if (l["speaker"] as? String) == "others" { k.recentOthers.append((Date(), w, hard(text))); k.recentOthers = k.recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
     else {   // hold my lines 3 s: if the meeting audio says the same, it was speaker echo -> drop
-      lineNo += 1; let x = Mine(n: lineNo, line: l, text: text, words: w); waiting.append(x)
+      lineNo += 1; let x = Mine(n: lineNo, line: l, text: text, words: w); k.waiting.append(x)
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-        guard let self, let i = self.waiting.firstIndex(where: { $0.n == x.n }) else { return }   // Stop has written it
-        self.waiting.remove(at: i); self.commitMine(x)
+        guard let self, let i = k.waiting.firstIndex(where: { $0.n == x.n }) else { return }   // Stop has written it
+        k.waiting.remove(at: i); self.commitMine(x, k)
       }
       return
     }
-    commit(l, text)
+    commit(l, text, k)
   }
-  private struct Mine { let n: Int; let line: [String: Any]; let text: String; let words: Set<String> }
-  private var waiting: [Mine] = [], lineNo = 0
-  private func commitMine(_ x: Mine) {
-    for (_, o) in recentOthers where !x.words.isEmpty && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
-    commit(x.line, x.text)
+  struct Mine { let n: Int; let line: [String: Any]; let text: String; let words: Set<String> }
+  private var lineNo = 0
+  private func commitMine(_ x: Mine, _ k: Talk) {
+    let h = hard(x.text)
+    for (_, o, oh) in k.recentOthers where !x.words.isEmpty && h == oh && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
+    commit(x.line, x.text, k)
   }
-  private func commit(_ l0: [String: Any], _ text: String) {
-    guard out != nil else { return }
+  private func commit(_ l0: [String: Any], _ text: String, _ k: Talk) {
+    guard k.out != nil else { return }
     var l = l0
     if (l["speaker"] as? String) == "others", let a = l["w_start"] as? Double, let b = l["w_end"] as? Double {
       let who = meet.speaker(from: Date(timeIntervalSince1970: a), to: Date(timeIntervalSince1970: b)); if !who.isEmpty { l["name"] = who }
     }
     l.removeValue(forKey: "w_start"); l.removeValue(forKey: "w_end"); l["asr"] = asrName
-    if running { onLine?(l["speaker"] as? String ?? "", text) }      // after Stop: write it, but show no new card
-    if let d = try? JSONSerialization.data(withJSONObject: l, options: [.sortedKeys]) { out?.write(d + "\n".data(using: .utf8)!) }
-    if running { set("listening · last: \(l["speaker"] ?? "") \(String(text.prefix(40)))") }
+    if k.live { onLine?(l["speaker"] as? String ?? "", text) }      // after Stop: write it, but show no new card
+    if let d = try? JSONSerialization.data(withJSONObject: l, options: [.sortedKeys]) { k.out?.write(d + "\n".data(using: .utf8)!) }
+    if k.live { set("listening · last: \(l["speaker"] ?? "") \(String(text.prefix(40)))") }
   }
 }

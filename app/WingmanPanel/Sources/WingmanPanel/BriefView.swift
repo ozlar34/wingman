@@ -14,6 +14,7 @@ struct Brief: Decodable {
 }
 
 struct BriefView: View {
+  var listening = false
   let b: Brief; var onSay: (BriefQ) -> Void; var onCopy: (String) -> Void
   @State var appear = false
   func card<C: View>(_ bg: Color, delay: Double, @ViewBuilder _ c: () -> C) -> some View {
@@ -102,7 +103,7 @@ struct BriefView: View {
           if b.read != nil { Text("Made from: " + madeFrom).foregroundColor(C4).lineLimit(1) }
           if let g = b.gaps, !g.isEmpty { Text("Not read: " + g.joined(separator: " · ")).foregroundColor(WARN).lineLimit(2) }      // never hide what is missing
         }.font(.system(size: 11.5))
-        Spacer(); Hint(k: "↩", l: "start listening")
+        Spacer(); Hint(k: "↩", l: listening ? "close" : "start listening")
       }.padding(.horizontal, 6).padding(.top, 12)
     }
     .padding(14).frame(width: 840)

@@ -80,10 +80,11 @@ def main():
     after = (datetime.now(timezone.utc) - timedelta(days=prof.get("lookback_days", 14))).strftime("%Y-%m-%d")
     skip_path = os.path.join(store, "not-mine.json")
     skip = json.load(open(skip_path)) if os.path.exists(skip_path) else {}
+    fp = os.path.join(store, "forgotten.json"); forgotten = set(json.load(open(fp))) if os.path.exists(fp) else set()     # deleted in Wingman: do not load again
     stats = {"listed": 0, "mine": 0, "new": 0, "updated": 0, "kept": 0, "no_transcript": 0, "errors": 0}
     for n in list_notes(key, after):
         stats["listed"] += 1
-        if skip.get(n["id"]) == n.get("updated_at"):
+        if n["id"] in forgotten or skip.get(n["id"]) == n.get("updated_at"):
             continue
         path = os.path.join(mdir, n["id"] + ".json")
         old = json.load(open(path)) if os.path.exists(path) else None

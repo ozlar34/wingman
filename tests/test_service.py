@@ -240,6 +240,63 @@ def brief_says_what_it_was_made_from():
 def ical_ids_can_be_opened():
     import re; assert re.fullmatch(r"[A-Za-z0-9_\-]+", S.ical_id("abc/1@google.com", datetime(2026, 1, 2, 3, 4))), "Today cannot open this meeting"
 
+# ---------- round 2: found by the check of round 1 ----------
+@contextlib.contextmanager
+def source(name, f):
+    old = S.SOURCES[name]; S.SOURCES[name] = f
+    try: yield
+    finally: S.SOURCES[name] = old
+def _it(id, **k): return {"id": id, "source": "meeting", "date": date.today().isoformat(), "title": "Secret", "head": "Secret", "text": "the merger", "group": id.rsplit(":", 1)[0], "people": "", "n_people": 0, "url": None, **k}
+@test
+def forgotten_while_it_is_read_stays_gone():
+    ix = index(prof({"granola_archive": {}})); old = S.Index.embed
+    def slow(self, t, query=False): S.Index.embed = old; ix.forget("m1"); return old(self, t, query)
+    with source("granola_archive", lambda *a: [_it("m1:s0")]):
+        S.Index.embed = slow
+        try: ix.refresh()
+        finally: S.Index.embed = old
+        assert not ix.items, "back after Forget"; ix.refresh(); assert not ix.items, "back at the next reading"
+@test
+def turned_off_slack_leaves_the_briefs():
+    p = prof({"slack": {}}); ix = index(p); add(ix, [{"id": "slack:C1:1", "source": "slack", "group": "C1:1", "title": "Slack #x"}, {"id": "m1:s0", "group": "m1"}]); os.makedirs(p.store + "/briefs")
+    for n, u in (("a", ["C1:1"]), ("b", ["m1"])): json.dump({"event_id": n, "used": u}, open(f"{p.store}/briefs/{n}.json", "w"))
+    old = S.subprocess.run; S.subprocess.run = lambda *a, **k: None
+    try: S.disconnect(p, "slack")
+    finally: S.subprocess.run = old
+    assert os.listdir(p.store + "/briefs") == ["b.json"], os.listdir(p.store + "/briefs")
+@test
+def last_note_of_a_folder_can_be_deleted():
+    d = tempfile.mkdtemp(); open(d + "/a.md", "w").write("# A\nthe secret plan of the year"); ix = index(prof({"local_folder": {"paths": d}})); ix.refresh(); assert ix.items
+    os.remove(d + "/a.md"); ix.refresh(); assert not ix.items, "the deleted note still answers"
+@test
+def missing_folder_deletes_nothing():
+    d = tempfile.mkdtemp(); open(d + "/a.md", "w").write("# A\nthe secret plan of the year"); ix = index(prof({"local_folder": {"paths": d}})); ix.refresh(); os.rename(d, d + "x"); ix.refresh()
+    assert ix.items and "local_folder" in ix.status["errors"]
+@test
+def each_meeting_gets_its_own_recap():
+    p = prof(calendar={"demo_events": "x"}); now = datetime.now().astimezone().replace(second=0, microsecond=0); S._board_cache["t"] = 0; os.makedirs(p.store + "/recaps"); evs = []
+    for n, m in (("first", -100), ("second", -70)):
+        t = now + timedelta(minutes=m); e = ev(n, m, 25); evs.append(e); json.dump({"summary": [n], "decisions": [], "my_actions": [], "title": n, "event_id": n}, open(f"{p.store}/recaps/{t.strftime('%Y-%m-%d_%H%M%S')}.json", "w"))
+        e["attendees"] = [{"email": "a@x"}, {"email": "b@x"}]
+    S.calendar_events = lambda *a: evs; d = {x["id"]: x["recap"] for x in S.board(p)["done"]}
+    assert len(d) == 2 and d["first"] != d["second"], d
+@test
+def brief_says_that_slack_was_read_in_part():
+    p = prof({"slack": {}}, calendar={"demo_events": "x"}); ix = index(p); S.find_event = lambda *a, **k: ev("e1", 30); S.llm_struct = lambda *a, **k: {"purpose": "x"}
+    with ix.db: ix.db.execute("insert into gaps values ('slack', 'channel:C1', '#pilot: not_in_channel')")
+    b = S.build_brief(ix, "e1"); assert any("not_in_channel" in g for g in b["gaps"]), b["gaps"]
+@test
+def closed_items_do_not_count_as_open():
+    ix = index(prof()); add(ix, [{"id": f"github:a/b#{i}", "source": "github", "title": f"Issue a/b#{i}", "text": f"issue a/b#{i}: thing {i} [{'open' if i == 0 else 'closed'}; author x]"} for i in range(60)])
+    parse_as(intent="list", sources=["github"], search="open github issues", people=[], after=None, before=None)
+    pq, got = S.retrieve(ix, "List all my open GitHub issues")[:2]; assert [x["title"] for x in got] == ["Issue a/b#0"], (len(got), pq.get("_matches"))
+
+@test
+def finished_recording_is_in_today_at_once():
+    p = prof(calendar={"demo_events": "x"}); now = datetime.now().astimezone(); os.makedirs(p.store + "/recaps"); e = ev("running", -10, 60); e["attendees"] = [{"email": "a@x"}, {"email": "b@x"}]; S.calendar_events = lambda *a: [e]
+    for m, x in ((-9, {"title": "running", "event_id": "running"}), (-1, {})): json.dump({"summary": ["s"], "my_actions": [{"action": "call"}], **x}, open(f"{p.store}/recaps/{(now + timedelta(minutes=m)).strftime('%Y-%m-%d_%H%M%S')}.json", "w"))
+    b = S.board(p); assert len(b["done"]) == 2, b["done"]; assert not b["actions"], "the same action is listed twice"
+
 @contextlib.contextmanager
 def server(p, ix=None):
     """The real server of `serve`, on a free port, without its loops."""

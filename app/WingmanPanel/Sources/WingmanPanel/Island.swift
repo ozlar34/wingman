@@ -46,7 +46,7 @@ enum Phase: Equatable { case idle, pre, listening, ghost, asked, folded, landed 
   @Published var nextQ = ""; @Published var nextReady = false
   var nextAnswer = ""; var nextSources: [Source] = []
   @Published var log: [(String, String)] = []
-  @Published var brief: Brief?; @Published var showBrief = false
+  @Published var brief: Brief?; @Published var showBrief = false; @Published var next = ""      // next: the meeting that comes while Wingman listens
   @Published var recap: Recap?; @Published var recapping = false
   @Published var started = ""
   @Published var showSettings = false; @Published var showToday = false
@@ -133,7 +133,7 @@ struct IslandView: View {
       if live.showContext { ContextView(c: ctx, close: onCloseContext).transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top))) }
       else if live.showToday { TodayView(t: TodayModel.shared).transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top))) }
       else if live.showSettings { SettingsView(s: settings, conn: conns, profiles: profileList).transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top))) }
-      else if live.showBrief, let b = live.brief { BriefView(b: b, onSay: onSay, onCopy: onCopyText).transition(live.reduceMotion ? .opacity : .asymmetric(
+      else if live.showBrief, let b = live.brief { BriefView(listening: live.listening, b: b, onSay: onSay, onCopy: onCopyText).transition(live.reduceMotion ? .opacity : .asymmetric(
           insertion: .scale(scale: 0.97, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -6)), removal: .opacity)) }
       else if homeOpen { home.transition(.opacity) }
       else if sheetOpen { sheet.transition(live.reduceMotion ? .opacity : .asymmetric(
@@ -174,6 +174,7 @@ struct IslandView: View {
       }
       if live.phase != .idle && live.phase != .landed && live.phase != .pre {
         Circle().fill(live.issue.isEmpty ? LIVE : WARN).frame(width: 7, height: 7)
+        if live.issue.isEmpty && !live.next.isEmpty && live.phase == .listening { Text(live.next).font(.system(size: 12.5, weight: .medium)).foregroundColor(C1).lineLimit(1).frame(maxWidth: 260).fixedSize() }
         if !live.issue.isEmpty { Text(live.issue).font(.system(size: 12.5, weight: .medium)).foregroundColor(WARN).lineLimit(1) }
         if let s = live.startedAt {
           TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -209,7 +210,7 @@ struct IslandView: View {
     switch live.phase {
     case .idle: if sheetOpen { HStack(spacing: 10) { if !homeOpen { ListenBtn(on: live.listening) { act("listen") } }; Hint(k: "esc", l: "close") { act("esc") } } } else { Hint(k: "⌥Space", l: "open") { act("hotkey") } }
     case .pre: if !live.started.isEmpty { HStack(spacing: 10) { Hint(k: "⌥Space", l: "listen") { act("hotkey") }; Button(action: { act("esc") }) { Text("Not now").font(.system(size: 11.5)).foregroundColor(C3).contentShape(Rectangle()) }.buttonStyle(.plain).focusable(false) } }
-               else if live.showBrief { HStack(spacing: 10) { Hint(k: "esc", l: "close") { act("esc") }; Hint(k: "↩", l: "start listening") { act("listen") } } } else { Hint(k: "⌥Space", l: "brief") { act("hotkey") } }
+               else if live.showBrief { HStack(spacing: 10) { Hint(k: "⌥Space", l: "ask") { act("hotkey") }; if live.listening { ListenBtn(on: true) { act("listen") } } else { Hint(k: "↩", l: "start listening") { act("listen") } }; Hint(k: "esc", l: "close") { act("esc") } } } else { Hint(k: "⌥Space", l: "brief") { act("hotkey") } }
     case .listening: HStack(spacing: 10) { Hint(k: "⌥Space", l: "ask") { act("hotkey") }; ListenBtn(on: live.listening, key: false) { act("listen") } }
     case .ghost: Hint(k: "⌥Space", l: live.ghostKind == "question" ? "take it" : "open") { act("hotkey") }
     case .asked: HStack(spacing: 10) { Hint(k: "esc", l: "close") { act("esc") }; Hint(k: "⌘", l: "shortcuts") }
@@ -254,14 +255,20 @@ struct IslandView: View {
     return (p[0], p.count == 2 ? p[1].trimmingCharacters(in: .whitespacesAndNewlines) : "")
   }
 
+  /// The six cards beside the answer: the sources that the answer names, [S7] too, come before the others.
+  var cards: [(Int, Source)] {
+    let all = Array(m.sources.enumerated()).map { ($0.offset, $0.element) }; if m.busy || all.count <= 6 { return Array(all.prefix(6)) }
+    let named = all.filter { m.answer.contains("S\($0.0 + 1)]") || m.answer.contains("S\($0.0 + 1),") }, rest = all.filter { x in !named.contains { $0.0 == x.0 } }
+    return (named + rest).prefix(6).sorted { $0.0 < $1.0 }
+  }
   var sheet: some View {
     HStack(alignment: .top, spacing: 12) {
       VStack(alignment: .leading, spacing: 7) {
         Text("SOURCES").font(.system(size: 10, weight: .semibold)).kerning(1.4).foregroundColor(C4)
-        ForEach(Array(m.sources.prefix(6).enumerated()), id: \.element.id) { i, s in
+        ForEach(cards, id: \.1.id) { i, s in
           Button(action: { if let u = s.url, let url = URL(string: u) { NSWorkspace.shared.open(url) } }) {
             VStack(alignment: .leading, spacing: 2) {
-              Text("\(s.source.uppercased()) · \(s.date)").font(.system(size: 9.5, weight: .semibold)).kerning(1.0).foregroundColor(C4)
+              Text("S\(i + 1) · \(s.source.uppercased()) · \(s.date)").font(.system(size: 9.5, weight: .semibold)).kerning(1.0).foregroundColor(C4)
               Text(s.title).font(.system(size: 12)).foregroundColor(C1).lineLimit(2).multilineTextAlignment(.leading)
             }.padding(.horizontal, 10).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
              .background(BG_PANE).clipShape(RoundedRectangle(cornerRadius: 9))
@@ -329,6 +336,7 @@ struct IslandView: View {
         }
       }
       ViewThatFits(in: .vertical) { recapBody; ScrollView { recapBody } }
+      if live.recap != nil && !live.recapping { HStack { Text("Saved. You find it again in Today.").font(.system(size: 11.5)).foregroundColor(C4); Spacer(); Hint(k: "⌘T", l: "Today") { act("today") } }.padding(.top, 12) }
     }
     .padding(18).frame(width: 660, alignment: .leading)
     .background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET))
