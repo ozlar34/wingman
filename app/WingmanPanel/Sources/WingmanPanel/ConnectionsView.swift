@@ -3,7 +3,7 @@ import AppKit
 
 struct Conn: Decodable, Identifiable, Hashable {
   let id: String; let status: String; let label: String; let fields: [[FieldVal]]; let help: String; let connected: Bool
-  let error: String?; let last_ok: String?; let ms: Int?
+  let error: String?; let gap: String?; let last_ok: String?; let ms: Int?
   let category: String?; let requires: String?; let available: Bool?; let message: String?
   enum FieldVal: Decodable, Hashable { case s(String), b(Bool)
     init(from d: Decoder) throws { let c = try d.singleValueContainer(); if let b = try? c.decode(Bool.self) { self = .b(b) } else { self = .s(try c.decode(String.self)) } }
@@ -61,6 +61,7 @@ struct ConnectionsView: View {
     Group {
       if !connected { Circle().stroke(C4, lineWidth: 1.2) }
       else if s == "ok" { Circle().fill(LIVE) }
+      else if s == "partial" { Circle().fill(WARN) }
       else { Circle().fill(Color(red: 0.86, green: 0.36, blue: 0.32)) }
     }.frame(width: 8, height: 8)
   }
@@ -83,8 +84,8 @@ struct ConnectionsView: View {
             dot(x.status, x.connected)
             VStack(alignment: .leading, spacing: 2) {
               Text(x.label).font(.system(size: 13)).foregroundColor(C1)
-              Text(!x.connected ? ((x.available ?? true) ? "Not connected" : "Connect your \(x.requires == "microsoft" ? "Microsoft 365" : "Google") account first") : x.status == "ok" ? "Connected · checked \(ago(x.last_ok))" : "Needs attention · \(x.error ?? "")")
-                .font(.system(size: 11)).foregroundColor(x.connected && x.status != "ok" ? Color(red: 0.86, green: 0.5, blue: 0.45) : C4).lineLimit(1)
+              Text(!x.connected ? ((x.available ?? true) ? "Not connected" : "Connect your \(x.requires == "microsoft" ? "Microsoft 365" : "Google") account first") : x.status == "ok" ? "Connected · checked \(ago(x.last_ok))" : x.status == "partial" ? "Connected, but not everything is read: \(x.gap ?? "")" : "Needs attention · \(x.error ?? "")")
+                .font(.system(size: 11)).foregroundColor(!x.connected || x.status == "ok" ? C4 : x.status == "partial" ? WARN : Color(red: 0.90, green: 0.55, blue: 0.50)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             if c.busy == x.id { ProgressView().controlSize(.small).scaleEffect(0.6) }

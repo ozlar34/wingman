@@ -6,7 +6,7 @@ import AppKit
 struct BLeft: Decodable, Hashable { let id: String?; let title: String; let start: String; let status: String?; let purpose: String?; var port: String? }
 struct BAct: Decodable, Hashable { let id: String; let text: String; let due: String?; let meeting: String?; let date: String?; var port: String? }
 struct BDone: Decodable, Hashable { let id: String?; let title: String; let start: String; let recap: String?; let notes_url: String?; var actions: [BAct]; var port: String? }
-struct BBoard: Decodable { var left: [BLeft]; var done: [BDone]; var actions: [BAct] }
+struct BBoard: Decodable { var left: [BLeft]; var done: [BDone]; var actions: [BAct]; let error: String? }
 
 func parseISO(_ s: String) -> Date? {
   let f = ISO8601DateFormatter(); if let d = f.date(from: s) { return d }
@@ -16,21 +16,32 @@ func parseISO(_ s: String) -> Date? {
 @MainActor final class TodayModel: ObservableObject {
   static let shared = TodayModel()
   @Published var left: [BLeft] = []; @Published var done: [BDone] = []; @Published var older: [BAct] = []; @Published var loading = false
-  @Published var finished: Set<String> = []
+  @Published var finished: Set<String> = []; @Published var error = ""; @Published var making: Set<String> = []; @Published var failed = ""
+  /// A brief that is not there yet: make it now and open it.
+  func make(_ m: BLeft) {
+    guard let id = m.id, !making.contains(id), let u = URL(string: "http://127.0.0.1:\(m.port ?? "8787")/brief?event=\(id)&build=1") else { return }
+    making.insert(id); failed = ""; var req = URLRequest(url: u); req.timeoutInterval = 300
+    Task {
+      let b = (try? await URLSession.shared.data(for: req)).flatMap { try? JSONDecoder().decode(Brief.self, from: $0.0) }
+      let open = making.contains(id); making.remove(id)
+      if let b, b.event_id != nil, b.error == nil { load(); if open { openBrief(id, m.port ?? "8787") } } else { failed = "The brief for “\(m.title)” could not be made. " + (b?.error ?? "Try again later.") }
+    }
+  }
   var ports: [String] = ["8787"]
   var openBrief: (String, String) -> Void = { _, _ in }; var openRecap: (String, String) -> Void = { _, _ in }; var copyDraft: (String, String) -> Void = { _, _ in }
   func load() {
     loading = true
     Task {
-      var L: [BLeft] = [], D: [BDone] = [], A: [BAct] = []
+      var L: [BLeft] = [], D: [BDone] = [], A: [BAct] = [], bad: [String] = []
       for p in ports {
-        guard let u = URL(string: "http://127.0.0.1:\(p)/board"), let (d, _) = try? await URLSession.shared.data(from: u), var b = try? JSONDecoder().decode(BBoard.self, from: d) else { continue }
+        guard let u = URL(string: "http://127.0.0.1:\(p)/board"), let (d, _) = try? await URLSession.shared.data(from: u), var b = try? JSONDecoder().decode(BBoard.self, from: d) else { bad.append("Wingman's service does not reply."); continue }
+        if let e = b.error { bad.append("The calendar could not be read. \(e)") }
         for i in b.left.indices { b.left[i].port = p }; for i in b.actions.indices { b.actions[i].port = p }
         for i in b.done.indices { b.done[i].port = p; for j in b.done[i].actions.indices { b.done[i].actions[j].port = p } }
         L += b.left.filter { $0.status != "solo" }; D += b.done; A += b.actions
       }
       left = L.sorted { (parseISO($0.start) ?? .distantFuture) < (parseISO($1.start) ?? .distantFuture) }
-      done = D.sorted { (parseISO($0.start) ?? .distantPast) > (parseISO($1.start) ?? .distantPast) }; older = A; loading = false
+      done = D.sorted { (parseISO($0.start) ?? .distantPast) > (parseISO($1.start) ?? .distantPast) }; older = A; loading = false; error = bad.joined(separator: " ")
     }
   }
   func finish(_ a: BAct) {
@@ -49,11 +60,19 @@ struct TodayView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack { Text("Today").font(.system(size: 16, weight: .medium)).foregroundColor(C1); Spacer(); Hint(k: "esc", l: "close") }
-      ScrollView {
+      ViewThatFits(in: .vertical) { list; ScrollView { list } }
+    }
+    .padding(.horizontal, 22).padding(.vertical, 18).frame(width: 640, alignment: .topLeading)
+    .background(BG_SHEET).clipShape(RoundedRectangle(cornerRadius: 22))
+    .onAppear { t.load() }
+  }
+  var list: some View {
         VStack(alignment: .leading, spacing: 0) {
-          head(t.left.isEmpty ? "Nothing left today" : "Left today · \(t.left.count)")
+          ForEach([t.error, t.failed].filter { !$0.isEmpty }, id: \.self) { e in
+            HStack(alignment: .top, spacing: 8) { Image(systemName: "exclamationmark.triangle").foregroundColor(WARN); Text(e).foregroundColor(C1).fixedSize(horizontal: false, vertical: true) }.font(.system(size: 12.5)).padding(.top, 12) }
+          head(t.left.isEmpty ? (t.error.isEmpty ? t.loading ? "Loading…" : "Nothing left today" : "Meetings not known") : "Left today · \(t.left.count)")
           ForEach(t.left, id: \.self) { m in
-            Button { t.openBrief(m.id ?? "", m.port ?? "8787") } label: {
+            Button { if m.status == "ready" { t.openBrief(m.id ?? "", m.port ?? "8787") } else { t.make(m) } } label: {
               HStack(spacing: 12) {
                 Text(hm(m.start)).font(.system(size: 12.5).monospacedDigit()).foregroundColor(C3).frame(width: 42, alignment: .leading)
                 VStack(alignment: .leading, spacing: 2) {
@@ -61,7 +80,8 @@ struct TodayView: View {
                   if let p = m.purpose { Text(p).font(.system(size: 12)).foregroundColor(C3).lineLimit(1) }
                 }
                 Spacer()
-                Text(m.status == "ready" ? "brief ready" : m.status ?? "").font(.system(size: 11.5)).foregroundColor(m.status == "ready" ? LIVE : C4)
+                if t.making.contains(m.id ?? "-") { ProgressView().controlSize(.mini); Text("making the brief…").font(.system(size: 11.5)).foregroundColor(C3) }
+                else { Text(m.status == "ready" ? "brief ready" : "make brief").font(.system(size: 11.5)).foregroundColor(m.status == "ready" ? LIVE : C2) }
               }.padding(.vertical, 8).contentShape(Rectangle())
             }.buttonStyle(.plain).overlay(alignment: .top) { line() }
           }
@@ -79,11 +99,6 @@ struct TodayView: View {
           if !t.older.isEmpty { head("Open actions · last 7 days") }
           ForEach(t.older, id: \.self) { a in act(a, sub: a.meeting).overlay(alignment: .top) { line() } }
         }
-      }.frame(maxHeight: 560)
-    }
-    .padding(.horizontal, 22).padding(.vertical, 18).frame(width: 640, alignment: .topLeading)
-    .background(BG_SHEET).clipShape(RoundedRectangle(cornerRadius: 22))
-    .onAppear { t.load() }
   }
   func act(_ a: BAct, sub: String?) -> some View {
     let isDone = t.finished.contains(a.id)

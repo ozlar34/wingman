@@ -88,10 +88,12 @@ final class Segmenter {
   var held: (text: String, raw: String)?   // others only: a finished-looking line, waiting one more chunk in case the person goes on
   init(speaker: String, tr: Transcriber, t0: Date, onLine: @escaping ([String: Any]) -> Void) {
     self.speaker = speaker; self.tr = tr; self.t0 = t0; self.onLine = onLine
-    queue = DispatchQueue(label: "wingman.seg.\(speaker)")
+    queue = DispatchQueue(label: "wingman.seg.\(speaker)"); queue.suspend()      // the sound waits here until the speech model is loaded (`open`)
     // A question ("…?") is passed on after the short silence; everything else still waits as long as before (0.45 s).
     cfg.minSilenceDuration = speaker == "others" ? 0.25 : 0.45; cfg.minSpeechDuration = 0.25
   }
+  private var isOpen = false
+  func open() { if !isOpen { isOpen = true; queue.resume() } }      // must come before the end of a segmenter, also when the model failed
   func feed(_ s: [Float]) {
     let arrived = Date()
     queue.async { self.lastArrival = arrived; self.chunk += s; while self.chunk.count >= 4096 { let c = Array(self.chunk.prefix(4096)); self.chunk.removeFirst(4096); self.process(c) } }
@@ -123,6 +125,16 @@ final class Segmenter {
       if inSpeech && Double(seg.count) / 16000 > 8 { await emit(); segStart = clock }
     }
     sem.wait()
+  }
+  /// Stop: write what is still open (a sentence that is being said, or one that waits for more), then call `done`.
+  func finish(_ done: @escaping () -> Void) {
+    queue.async {
+      if self.inSpeech || self.held != nil { self.seg += self.chunk }; self.chunk = []
+      let sem = DispatchSemaphore(value: 0)
+      Task { defer { sem.signal() }
+        if let h = self.held { self.held = nil; self.seg = []; self.commit(h.text, h.raw) } else if self.inSpeech { self.inSpeech = false; await self.emit() } }
+      sem.wait(); done()
+    }
   }
   private func emit() async {
     let s = seg; seg = []
@@ -232,6 +244,13 @@ final class SystemTap {
   var me: Segmenter?; var others: Segmenter?; var out: FileHandle?; var outPath = ""
   var running = false; var status = "idle"; var recentOthers: [(Date, Set<String>)] = []
   var onStatus: ((String) -> Void)?
+  /// What does not work now, in plain words; "" = all well. Shown in the window, because the menu can be hidden.
+  var onIssue: ((String) -> Void)?
+  private var issues: [String: String] = [:]
+  private func issue(_ k: String, _ t: String?) { guard issues[k] != t else { return }; issues[k] = t; onIssue?(["model", "mic", "others"].compactMap { issues[$0] }.joined(separator: " · ")) }
+  private(set) var starting = false; private var closing = false
+  var active: Bool { running || starting }     // from the moment of Start, also while the speech model loads
+  var feed: (me: String, others: String)?      // dev: two sound files instead of the microphone and the meeting sound
   var onLine: ((String, String) -> Void)?
   var onLevel: ((Double) -> Void)?
   var onSpeechStart: ((String) -> Void)?
@@ -249,30 +268,59 @@ final class SystemTap {
   // Test copies (WINGMAN_NO_LISTEN=1): no way to start listening opens the microphone or the system audio.
   static let blocked = ProcessInfo.processInfo.environment["WINGMAN_NO_LISTEN"] == "1"
   func start() async {
-    guard !Self.blocked, !running else { return }
+    guard !Self.blocked || feed != nil, !active else { return }
+    starting = true; defer { starting = false }; issues = [:]; onIssue?("")
+    while closing { try? await Task.sleep(nanoseconds: 50_000_000) }     // the last meeting is still being written
     var cfg = ListenConfig.load()
     if let p = profile { cfg.store = p.store; cfg.vocabulary_file = p.vocabulary_file }
     let dir = (cfg.store as NSString).expandingTildeInPath + "/live"
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd_HHmmss"
-    outPath = "\(dir)/\(f.string(from: Date())).jsonl"
+    let path = "\(dir)/\(f.string(from: Date())).jsonl"
+    if feed == nil, await !AVCaptureDevice.requestAccess(for: .audio) { set("microphone not allowed"); issue("mic", "microphone not allowed: System Settings, Privacy") }   // wait for the answer: a mic started before it stays silent
+    guard starting else { return }      // Stop was pressed during the question of macOS
+    outPath = path; recentOthers = []
     FileManager.default.createFile(atPath: outPath, contents: nil); out = FileHandle(forWritingAtPath: outPath)
-    if await !AVCaptureDevice.requestAccess(for: .audio) { set("microphone not allowed") }   // wait for the answer: a mic started before it stays silent
-    set("loading models…")
-    do { try await tr.load(vocabFile: cfg.vocabulary_file) } catch { set("model load failed: \(error.localizedDescription)"); return }
+    if out == nil { issue("model", "cannot write the transcript") }
     let t0 = Date()
     me = Segmenter(speaker: "me", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l) } }
     others = Segmenter(speaker: "others", tr: tr, t0: t0) { [weak self] l in DispatchQueue.main.async { self?.write(l) } }
     me?.onStart = { [weak self] in DispatchQueue.main.async { self?.onSpeechStart?("me") } }
-    do { try startMic() } catch { set("mic failed: \(error.localizedDescription)") }
+    // Hear first, load then: loading the model takes seconds (the first time minutes), and what is said meanwhile must not be lost.
+    running = true; set("loading models…")
+    if let feed { play(feed); await load(cfg.vocabulary_file); return }
+    do { try startMic() } catch { set("mic failed: \(error.localizedDescription)"); issue("mic", "no microphone") }
     do { try tap.start { [weak self] b in guard let self else { return }; let s = self.sysConv.convert(b); self.others?.feed(s); let v = self.rms(s); DispatchQueue.main.async { self.sysAt = Date(); self.level("others", v) } } }
-    catch { set("system audio failed: \(error.localizedDescription)") }
+    catch { set("system audio failed: \(error.localizedDescription)"); issue("others", "cannot hear the others") }
     // Speaker names from Google Meet need the Accessibility permission. Ask once, not at every meeting; later: Settings, Speaker names.
     if MeetSpeakers.trusted(prompt: !prefs.bool(forKey: "axAsked")) { meet.start() }
     prefs.set(true, forKey: "axAsked")
-    let used = await tr.model, note = await tr.note; asrName = used.rawValue
-    running = true; startGuard(); set("listening · " + (note.isEmpty ? used.label : note)); onMic?()
+    startGuard(); onMic?(); await load(cfg.vocabulary_file)
   }
+  private func load(_ vocab: String?) async {
+    let mine = [me, others].compactMap { $0 }
+    let slow = Task { @MainActor in try? await Task.sleep(nanoseconds: 2_500_000_000); if !Task.isCancelled { issue("model", "getting ready, your words are kept") } }
+    do {
+      try await tr.load(vocabFile: vocab); slow.cancel(); issue("model", out == nil ? "cannot write the transcript" : nil)
+      let used = await tr.model, note = await tr.note; asrName = used.rawValue; mine.forEach { $0.open() }
+      if running { set("listening · " + (note.isEmpty ? used.label : note)) }
+    } catch {
+      slow.cancel(); mine.forEach { $0.open() }; let why = error.localizedDescription
+      stop { [weak self] _ in self?.set("model load failed: \(why)"); self?.issue("model", "the speech model did not load") }
+    }
+  }
+  /// dev: the two files in real time, through the same way as a meeting.
+  private func play(_ f: (me: String, others: String)) {
+    for (p, s) in [(f.me, me), (f.others, others)] {
+      guard !p.isEmpty, let a = try? AudioConverter().resampleAudioFile(URL(fileURLWithPath: p)), let s else { continue }
+      let q = DispatchQueue(label: "wingman.feed"); let t = DispatchSource.makeTimerSource(queue: q); var i = 0; let t0 = Date()
+      t.schedule(deadline: .now(), repeating: 0.064)
+      t.setEventHandler {     // by the clock: macOS slows down the timers of an app without a window
+        while Double(i) / 16000 < Date().timeIntervalSince(t0) { s.feed(i < a.count ? Array(a[i..<min(i + 1024, a.count)]) : [Float](repeating: 0, count: 1024)); i += 1024 } }
+      feedTimers.append(t); t.resume()
+    }
+  }
+  private var feedTimers: [DispatchSourceTimer] = []
   func startMic() throws {
     if Self.blocked { return }
     macMic?.stop(); macMic = nil; watchDefaultMic()
@@ -305,7 +353,10 @@ final class SystemTap {
   private func checkSound() {
     guard running else { return }
     let now = Date()
-    if micAt > micTry { micWait = 4 }; if sysAt > sysTry { sysWait = 2 }
+    if micAt > micTry { micWait = 4; if issues["mic"] != nil && now.timeIntervalSince(micAt) < 2 { issue("mic", nil) } }
+    if sysAt > sysTry, issues["others"] != nil { issue("others", nil) }
+    if now.timeIntervalSince(micAt) > 12, issues["mic"] == nil { issue("mic", "no sound from the microphone") }
+    if sysAt > sysTry { sysWait = 2 }
     if now.timeIntervalSince(max(micAt, micTry)) > micWait { micTry = now; micWait = min(10, micWait * 2); log("no microphone data: restart"); restartMic() }
     if now.timeIntervalSince(max(sysAt, sysTry)) > sysWait { sysTry = now; sysWait = min(10, sysWait * 2); log("no system audio data: restart"); tap.restart() }
   }
@@ -314,7 +365,7 @@ final class SystemTap {
   private func restartMic(_ tries: Int = 5) {
     guard running else { return }
     do { try startMic(); set("mic switched"); onMic?() } catch {
-      guard tries > 1 else { set("mic failed: \(error.localizedDescription)"); return }
+      guard tries > 1 else { set("mic failed: \(error.localizedDescription)"); issue("mic", "no microphone"); return }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.restartMic(tries - 1) }
     }
   }
@@ -325,9 +376,16 @@ final class SystemTap {
     useBuiltIn = true
     do { try startMic(); set("listening · Mac microphone") } catch { useBuiltIn = false; restartMic() }
   }
-  func stop() {
-    guardTimer?.invalidate(); guardTimer = nil
-    macMic?.stop(); macMic = nil; tap.stop(); meet.stop(); running = false; out?.closeFile(); out = nil; set("stopped · \(outPath)")
+  /// Ends the capture at once. `done(file)` comes when the last words are written ("" = nothing was recorded).
+  func stop(_ done: @escaping (String) -> Void = { _ in }) {
+    guard running else { starting = false; set("stopped"); done(""); return }
+    guardTimer?.invalidate(); guardTimer = nil; feedTimers.forEach { $0.cancel() }; feedTimers = []
+    macMic?.stop(); macMic = nil; tap.stop(); running = false; closing = true; set("writing the last words…"); let file = outPath
+    let g = DispatchGroup(); for s in [me, others].compactMap({ $0 }) { g.enter(); s.finish { g.leave() } }
+    g.notify(queue: .main) { MainActor.assumeIsolated {      // the lines of `finish` are in the main queue before this
+      let w = self.waiting; self.waiting = []; for x in w { self.commitMine(x) }
+      self.meet.stop(); self.out?.closeFile(); self.out = nil; self.me = nil; self.others = nil; self.closing = false; self.issues = [:]; self.onIssue?(""); self.set("stopped · \(file)"); done((file as NSString).lastPathComponent)
+    } }
   }
   private func set(_ s: String) { status = s; onStatus?(s) }
   private func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 }) }
@@ -336,25 +394,30 @@ final class SystemTap {
     if text.split(separator: " ").count < 3 && !text.contains("?") { return }      // drop fragments ("Peace.", "It's it")
     if (l["speaker"] as? String) == "others" { recentOthers.append((Date(), w)); recentOthers = recentOthers.filter { Date().timeIntervalSince($0.0) < 20 } }
     else {   // hold my lines 3 s: if the meeting audio says the same, it was speaker echo -> drop
-      let file = outPath
+      lineNo += 1; let x = Mine(n: lineNo, line: l, text: text, words: w); waiting.append(x)
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-        guard let self, self.outPath == file else { return }   // not into the next meeting
-        for (_, o) in self.recentOthers where !w.isEmpty && Double(w.intersection(o).count) / Double(w.count) > 0.6 { return }
-        self.commit(l, text)
+        guard let self, let i = self.waiting.firstIndex(where: { $0.n == x.n }) else { return }   // Stop has written it
+        self.waiting.remove(at: i); self.commitMine(x)
       }
       return
     }
     commit(l, text)
   }
+  private struct Mine { let n: Int; let line: [String: Any]; let text: String; let words: Set<String> }
+  private var waiting: [Mine] = [], lineNo = 0
+  private func commitMine(_ x: Mine) {
+    for (_, o) in recentOthers where !x.words.isEmpty && Double(x.words.intersection(o).count) / Double(x.words.count) > 0.6 { return }
+    commit(x.line, x.text)
+  }
   private func commit(_ l0: [String: Any], _ text: String) {
-    guard running else { return }   // a line held for 3 s can arrive after Stop
+    guard out != nil else { return }
     var l = l0
     if (l["speaker"] as? String) == "others", let a = l["w_start"] as? Double, let b = l["w_end"] as? Double {
       let who = meet.speaker(from: Date(timeIntervalSince1970: a), to: Date(timeIntervalSince1970: b)); if !who.isEmpty { l["name"] = who }
     }
     l.removeValue(forKey: "w_start"); l.removeValue(forKey: "w_end"); l["asr"] = asrName
-    onLine?(l["speaker"] as? String ?? "", text)
+    if running { onLine?(l["speaker"] as? String ?? "", text) }      // after Stop: write it, but show no new card
     if let d = try? JSONSerialization.data(withJSONObject: l, options: [.sortedKeys]) { out?.write(d + "\n".data(using: .utf8)!) }
-    set("listening · last: \(l["speaker"] ?? "") \(String(text.prefix(40)))")
+    if running { set("listening · last: \(l["speaker"] ?? "") \(String(text.prefix(40)))") }
   }
 }

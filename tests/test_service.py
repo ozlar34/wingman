@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Tests of the Ask service without network, model or real data: `uv run python tests/test_service.py [name part]` (a few seconds).
+Every web answer is made up here; every store is a throw-away folder."""
+import contextlib, io, json, os, sys, tempfile, threading, time, types, urllib.request
+from datetime import date, datetime, timedelta, timezone
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "wingmand"))
+import numpy as np
+import ask_service as S
+
+class R:                                   # one web answer
+    def __init__(self, code=200, js=None, text=None, headers=None): self.status_code, self._j, self.text, self.headers = code, js, text if text is not None else json.dumps(js), headers or {}; self.content = self.text.encode()
+    def json(self): return json.loads(self.text)
+    def raise_for_status(self):
+        if self.status_code >= 400: raise RuntimeError(f"HTTP {self.status_code}")
+@contextlib.contextmanager
+def web(get=None, post=None):
+    old = S.httpx.get, S.httpx.post, S.time.sleep
+    no = lambda url, **k: (_ for _ in ()).throw(AssertionError("unexpected web call " + url))
+    S.httpx.get, S.httpx.post = get or no, post or no; S.time.sleep = lambda s: None
+    try: yield
+    finally: S.httpx.get, S.httpx.post, S.time.sleep = old
+
+def prof(sources=None, **kw):
+    d = tempfile.mkdtemp(); p = {"name": "test", "store": d + "/store", "user_name": "Jordan", "since": (date.today() - timedelta(days=60)).isoformat(),
+                                 "models": {"provider": "claude-cli", "answer": "x", "embed": "test"}, "sources": sources or {}, **kw}
+    json.dump(p, open(d + "/profile.json", "w")); S.PROFILE_PATH = d + "/profile.json"
+    old = S.cli_backend.Pool; S.cli_backend.Pool = lambda cwd: types.SimpleNamespace(warm=lambda *a: None)
+    try: return S.Profile(d + "/profile.json")
+    finally: S.cli_backend.Pool = old
+def embed(self, texts, query=False):       # words -> numbers, no model
+    a = np.zeros((len(texts), 64), np.float32) + 1e-3
+    for i, t in enumerate(texts):
+        for w in S.TOK.findall(t.lower()): a[i, sum(map(ord, w)) % 64] += 1
+    return a / np.linalg.norm(a, axis=1, keepdims=True)
+S.Index.embed = embed
+def index(p): ix = S.Index(p); S._ix_ref["ix"] = ix; S._health.clear(); S._cache.clear(); return ix
+def add(ix, items):
+    rows = []
+    for i, x in enumerate(items):
+        x = {"id": f"i{i}", "date": date.today().isoformat(), "title": "T", "text": "", "people": "", "n_people": 0, "url": None, "source": "meeting", **x}; x.setdefault("group", x["id"]); x.setdefault("head", x["title"])
+        rows.append((x["id"], "h", x["source"], x["date"], x["title"], x["head"], x["text"], x["group"], x["people"], x["n_people"], x["url"], ix.embed([x["head"] + "\n" + x["text"]])[0].tobytes()))
+    with ix.db: ix.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    ix.load()
+def conn(p, cid): return next(c for c in S.connections(p)["connections"] if c["id"] == cid)
+def google(p, get):                        # signed in to Google; `get` answers everything after the token
+    f = p.store + "/oauth.json"; json.dump({"token_uri": "https://token", "client_id": "a", "client_secret": "b", "refresh_token": "c"}, open(f, "w")); p.p.setdefault("accounts", {})["google"] = {"oauth_file": f}
+    return web(get=get, post=lambda url, **k: R(js={"access_token": "t"}))
+def parse_as(**pq): S.llm = lambda *a, **k: json.dumps(pq)
+
+T = {}
+def test(f): T[f.__name__] = f; return f
+
+# ---------- 1 no wrong answers ----------
+@test
+def list_question_finds_every_item():
+    ix = index(prof()); add(ix, [{"id": f"github:a/b#{i}", "source": "github", "title": f"Issue a/b#{i}", "text": t} for i, t in enumerate(["Login page is slow [open]", "Add dark mode [open]", "Crash on start [open]", "Typo in the footer [open]", "Update the docs [open]"])])
+    parse_as(intent="list", sources=["github"], search="open github items", people=[], after=None, before=None)
+    got = {x["title"] for x in S.retrieve(ix, "List all my open GitHub items")[1]}; assert len(got) == 5, f"{len(got)} of 5"
+@test
+def list_question_finds_the_meeting_it_names():
+    ix = index(prof()); add(ix, [{"title": "Design review · onboarding form", "text": "## Actions\n- Sam: send the legal review request.\n- Jordan: update the form copy."}, {"title": "Pilot planning review", "text": "all the items from the list"}])
+    parse_as(intent="list", sources=[], search="design review action items", people=[], after=None, before=None)
+    got = [x["title"] for x in S.retrieve(ix, "List all action items from the design review")[1]]; assert any("Design review" in t for t in got), got
+@test
+def list_longer_than_the_limit_says_so():
+    ix = index(prof()); add(ix, [{"id": f"github:a/b#{i}", "source": "github", "title": f"Issue a/b#{i}", "text": f"Thing {i} [open]"} for i in range(60)])
+    parse_as(intent="list", sources=["github"], search="open github items", people=[], after=None, before=None); seen = {}
+    real = S.llm
+    def llm(p, model, system, user, **k):
+        if k.get("stream"): seen["u"] = user; return iter(["ok"])
+        return real(p, model, system, user, **k)
+    S.llm = llm; list(S.answer(ix, "List all my open GitHub items")[0]); assert "60" in seen["u"], "the model is not told that 60 items match"
+@test
+def odd_dates_from_the_parse_do_not_hide_everything():
+    ix = index(prof()); add(ix, [{"title": "Pilot", "text": "read-out end of March"}]); parse_as(intent="when", sources=[], search="read-out", people=[], after="null", before="")
+    assert S.retrieve(ix, "When is the read-out?")[2], "nothing found"
+@test
+def broken_parse_answer_is_no_crash():
+    ix = index(prof()); add(ix, [{"title": "Pilot", "text": "read-out end of March"}]); S.llm = lambda *a, **k: '{"intent": "when", oops}'
+    assert S.retrieve(ix, "When is the read-out?")[1]
+@test
+def model_error_is_told_not_empty():
+    p = prof(); p.provider = "anthropic"; p.base = "https://m"
+    class St:
+        status_code = 401; text = '{"error":{"type":"authentication_error"}}'
+        def __enter__(s): return s
+        def __exit__(s, *a): return False
+        def read(s): return b""
+        def iter_lines(s): return iter([s.text])
+    p.http = types.SimpleNamespace(stream=lambda *a, **k: St())
+    S.llm = LLM
+    try: out = "".join(S.llm(p, "m", "s", "u", stream=True))
+    except Exception as e: assert "401" in str(e), e; return
+    raise AssertionError(f"no error, the answer is {out!r}")
+@test
+def a_question_for_one_brief_never_gives_another():
+    p = prof(calendar={"demo_events": "x"}); os.makedirs(p.store + "/briefs"); now = datetime.now().astimezone()
+    json.dump({"event_id": "other", "title": "Other", "start": (now + timedelta(minutes=5)).isoformat()}, open(p.store + "/briefs/other.json", "w"))
+    S.calendar_events = lambda *a: [ev("other", 5), ev("wanted", 60)]
+    with server(p) as get: assert get("/brief?event=wanted") == {}, "got the brief of another meeting"
+
+# ---------- 2 no silent gaps ----------
+def ev(id, minutes, dur=30, title=None): st = datetime.now(timezone.utc) + timedelta(minutes=minutes); return {"id": id, "summary": title or id, "start": {"dateTime": st.isoformat()}, "end": {"dateTime": (st + timedelta(minutes=dur)).isoformat()}, "attendees": [{"email": "a@x"}, {"email": "b@x"}]}
+@test
+def reading_error_is_not_ok_in_connections():
+    p = prof({"github": {"token": "~/x", "username": "u"}}); ix = index(p); S.read_var = lambda *a: "tok"
+    with web(get=lambda url, **k: R(js={"login": "u"}) if url.endswith("/user") else R(422, {"message": "bad"})):
+        ix.refresh(); c = conn(p, "github"); assert c["status"] != "ok" and "422" in c.get("error", ""), c
+def _silent(name, cfg, get=None, post=None, p=None):
+    p = p or prof({name: cfg}); p.p["sources"] = {name: cfg}; ix = index(p); S.read_var = lambda *a: "tok"; S.jira_auth = lambda c: "x"
+    with web(get=get, post=post): ix.refresh()
+    assert ix.status["errors"].get(name) or S.gap_texts(ix, name), "failed without a word: " + json.dumps(ix.status["sources"].get(name))
+    assert not dict(ix.db.execute("select source, last from runs")).get(name), "the time window moved on: what failed is never read again"
+@test
+def jira_error_is_told(): _silent("jira", {"site": "s"}, post=lambda url, **k: R(401, {"errorMessages": ["no"]}))
+@test
+def confluence_error_is_told(): _silent("confluence", {"site": "s", "token": "t"}, get=lambda url, **k: R(403, {"message": "no"}))
+@test
+def slack_channel_error_is_told():
+    old = S.slack_client
+    def post(url, data=None, **k):
+        m = url.split("/")[-1]; return R(js={"auth.test": {"ok": True, "user_id": "U"}, "users.list": {"ok": True, "members": []}, "conversations.info": {"ok": True, "channel": {"name": "pilot"}}, "search.messages": {"ok": True, "messages": {}}}.get(m, {"ok": False, "error": "not_in_channel"}))
+    S.slack_client = lambda cfg: ("t", types.SimpleNamespace(post=post), "https://slack/")
+    try: _silent("slack", {"channels": ["C1"]})
+    finally: S.slack_client = old
+@test
+def drive_error_is_told():
+    p = prof()
+    with google(p, None): pass
+    _silent("gdrive", {}, get=lambda url, **k: R(403, {"error": {"message": "no"}}), post=lambda url, **k: R(js={"access_token": "t"}), p=p)
+def _drive(code): 
+    p = prof({"gdrive": {}}); ix = index(p); f = [{"id": "1", "name": "Budget plan", "mimeType": "application/vnd.google-apps.document", "modifiedTime": date.today().isoformat() + "T10:00:00Z"}]
+    with google(p, lambda url, **k: R(code, {}, text="x") if "/export" in url else R(js={"files": f}) if url.endswith("/files") else R(js={})): ix.refresh(); return p, ix, conn(p, "gdrive")
+@test
+def drive_file_that_cannot_be_read_is_named(): p, ix, c = _drive(403); assert c["status"] == "partial" and "Budget plan" in c["gap"], c
+@test
+def drive_file_gap_stays_after_the_next_reading():
+    p, ix, c = _drive(403)
+    with google(p, lambda url, **k: R(js={"files": []})): ix.refresh(); c = conn(p, "gdrive"); assert c["status"] == "partial", c
+@test
+def drive_file_with_a_short_error_is_read_again(): p, ix, c = _drive(503); assert not dict(ix.db.execute("select source, last from runs")).get("gdrive"), "window moved on"
+@test
+def gmail_limit_is_told():
+    p = prof({"gmail": {"max_threads": 3}}); ix = index(p)
+    msg = {"messages": [{"internalDate": str(int(time.time() * 1000)), "snippet": "hello", "payload": {"headers": [{"name": "Subject", "value": "S"}, {"name": "From", "value": "a@x"}]}}]}
+    get = lambda url, params=None, **k: R(js={"threads": [{"id": str(i)} for i in range(5)]}) if url.endswith("/threads") else R(js=msg)
+    with google(p, get): ix.refresh(); c = conn(p, "gmail"); assert c["status"] == "partial" and "3" in c["gap"], c
+@test
+def google_sign_in_that_ended_is_said_clearly():
+    p = prof({"gmail": {}}); google(p, None)
+    with web(post=lambda url, **k: R(400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."})): c = S.check_connection(p, "google")
+    assert "sign" in c["error"].lower() and "KeyError" not in c["error"], c["error"]
+@test
+def calendar_error_is_not_an_empty_day():
+    p = prof()
+    with google(p, None): pass
+    p.p["calendar"] = {"google_oauth_file": p.p["accounts"]["google"]["oauth_file"]}
+    with web(get=lambda url, **k: R(403, {"error": {"message": "no"}}), post=lambda url, **k: R(js={"access_token": "t"})):
+        S._board_cache.update(t=0, v=None); assert S.board(p).get("error"), "the board says: no meetings"; assert S.check_connection(p, "calendar_google")["status"] == "down"
+        assert "could not be read" in S.calendar_source(p)["text"]
+@test
+def unreadable_note_is_named():
+    d = tempfile.mkdtemp(); open(d + "/a.md", "w").write("hello"); open(d + "/broken.docx", "w").write("not a real file")
+    p = prof({"local_folder": {"paths": d}}); ix = index(p); ix.refresh(); c = conn(p, "local_folder"); assert c["status"] == "partial" and "broken" in c["gap"], c
+@test
+def old_new_note_is_found():
+    d = tempfile.mkdtemp(); open(d + "/a.md", "w").write("first note"); p = prof({"local_folder": {"paths": d}}); ix = index(p); ix.refresh()
+    f = d + "/copied.md"; open(f, "w").write("copied note"); t = time.time() - 20 * 86400; os.utime(f, (t, t)); ix.refresh()
+    assert any(x["title"] == "copied" for x in ix.items), "a new note with an old date is missing"
+@test
+def new_items_show_before_the_last_source_is_ready():
+    p = prof({"fixtures": {"file": "x"}, "gmail": {}}); ix = index(p); seen = []
+    old = dict(S.SOURCES); it = dict(id="fx:0", source="slack", date=date.today().isoformat(), title="t", head="t", text="x", group="g", people="", n_people=0, url=None)
+    S.SOURCES["fixtures"] = lambda *a: [it]; S.SOURCES["gmail"] = lambda *a: seen.append(len(ix.items)) or []
+    try: ix.refresh()
+    finally: S.SOURCES.update(old)
+    assert seen == [1], "the first source shows only after the last one"
+@test
+def settings_show_what_is_really_used():
+    with server(prof()) as get: assert get("/settings")["brief_morning_batch"] == "08:00", "Settings says Off, but the service builds at 08:00"
+
+# ---------- 3 privacy ----------
+def _titles(ix, q): return [x["title"] for x in S.answer(ix, q)[1]]
+def _quiet(): S.llm = lambda *a, **k: iter(["ok"]) if k.get("stream") else "{}"
+@test
+def forgotten_meeting_is_gone_at_once():
+    ix = index(prof()); add(ix, [{"id": "m1:s0", "group": "m1", "title": "Secret talk", "text": "the merger"}, {"title": "Other", "text": "lunch"}]); _quiet()
+    assert "Secret talk" in _titles(ix, "merger plan"); ix.forget("m1"); assert "Secret talk" not in _titles(ix, "merger plan"), "still in the answer from memory"
+@test
+def live_transcript_can_be_forgotten():
+    p = prof(); ix = index(p); os.makedirs(p.store + "/live"); os.makedirs(p.store + "/recaps"); n = "2026-12-26_100000"
+    open(f"{p.store}/live/{n}.jsonl", "w").write("{}\n"); json.dump({}, open(f"{p.store}/recaps/{n}.json", "w")); add(ix, [{"id": f"live:{n}.jsonl:0", "group": f"live:{n}.jsonl", "title": "Private"}])
+    with server(p, ix) as get:
+        r = get("/forget", {"meeting_id": f"live:{n}.jsonl"}); assert r["deleted_items"] == 1, r
+    assert not os.path.exists(f"{p.store}/live/{n}.jsonl") and not os.path.exists(f"{p.store}/recaps/{n}.json"), "the files are still there and are read again"
+@test
+def brief_made_from_a_forgotten_meeting_is_gone():
+    p = prof(); ix = index(p); add(ix, [{"id": "m1:s0", "group": "m1", "title": "Secret", "text": "x", "people": "anna, ben", "date": (date.today() - timedelta(days=2)).isoformat()}])
+    e = ev("e1", 30); e["attendees"] = [{"displayName": "Anna"}, {"displayName": "Ben"}]; S.find_event = lambda *a, **k: e; S.llm_struct = lambda *a, **k: {"purpose": "about the secret"}
+    p.p["calendar"] = {"demo_events": "x"}; S.calendar_events = lambda *a: [e]; S.build_brief(ix, "e1"); f = p.store + "/briefs/e1.json"; assert os.path.exists(f)
+    ix.forget("m1"); assert not os.path.exists(f), "the brief still tells what the meeting said"
+@test
+def turned_off_source_leaves_the_answers():
+    p = prof({"gmail": {}, "github": {"token": "x"}}); ix = index(p); add(ix, [{"id": "gmail:1", "source": "gmail", "title": "Email · Doctor", "text": "result"}, {"id": "github:a#1", "source": "github", "title": "Issue"}]); _quiet()
+    assert "Email · Doctor" in _titles(ix, "doctor result"); old = S.subprocess.run; S.subprocess.run = lambda *a, **k: None
+    try: S.disconnect(p, "gmail")
+    finally: S.subprocess.run = old
+    assert "Email · Doctor" not in _titles(ix, "doctor result"), "mail still in the answers after turning Gmail off"; assert len(ix.items) == 1
+@test
+def google_account_can_be_turned_off():
+    p = prof({"gdrive": {}}); google(p, None); p.p["calendar"] = {"google_oauth_file": p.p["accounts"]["google"]["oauth_file"]}; ix = index(p); add(ix, [{"id": "gdrive:1:0", "source": "drive", "title": "Doc"}]); S.disconnect(p, "google")
+    assert S._cfg_for(p, "google") is None, "still connected"; assert not ix.items, "its files are still in the answers"
+@test
+def a_web_page_cannot_use_the_service():
+    p = prof(); ix = index(p); add(ix, [{"id": "m1:s0", "group": "m1"}])
+    with server(p, ix) as get:
+        for h in ({"Origin": "https://evil.example"}, {"Host": "evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
+            code = get("/forget", {"meeting_id": "m1"}, h, status=True); assert code == 403, f"{h}: {code}"
+        assert get("/forget", {"meeting_id": "m1"})["deleted_items"] == 1
+
+# ---------- 4 meetings ----------
+def _briefs(p, l):
+    os.makedirs(p.store + "/briefs", exist_ok=True)
+    for id, m in l: json.dump({"event_id": id, "title": id, "start": (datetime.now(timezone.utc) + timedelta(minutes=m)).isoformat()}, open(f"{p.store}/briefs/{id}.json", "w"))
+@test
+def next_meeting_comes_before_the_running_one():
+    p = prof(calendar={"demo_events": "x"}); _briefs(p, [("running", -50), ("next", 10)]); S.calendar_events = lambda *a: [ev("running", -50, 60), ev("next", 10)]; assert S.latest_brief(p)["event_id"] == "next"
+@test
+def moved_and_cancelled_meetings():
+    p = prof(calendar={"demo_events": "x"}); _briefs(p, [("cancelled", 5), ("moved", -300)]); S.calendar_events = lambda *a: [ev("moved", 12)]; b = S.latest_brief(p)
+    assert b and b["event_id"] == "moved", b; assert abs((datetime.fromisoformat(b["start"]) - datetime.now(timezone.utc)).total_seconds() - 720) < 30, "old start time"
+@test
+def calendar_down_still_shows_the_brief():
+    p = prof(calendar={"demo_events": "x"}); _briefs(p, [("a", 5)]); S.calendar_events = lambda *a: 1 / 0; assert S.latest_brief(p)["event_id"] == "a"
+@test
+def brief_says_what_it_was_made_from():
+    p = prof(calendar={"demo_events": "x"}); ix = index(p); ix.status["errors"]["slack"] = "HTTP 500"; p.p["sources"] = {"slack": {}}; S.find_event = lambda *a, **k: ev("e1", 30); S.llm_struct = lambda *a, **k: {"purpose": "x"}
+    b = S.build_brief(ix, "e1"); assert b.get("read", {}).get("meetings") == 0 and any("Slack" in g for g in b.get("gaps", [])), b
+@test
+def ical_ids_can_be_opened():
+    import re; assert re.fullmatch(r"[A-Za-z0-9_\-]+", S.ical_id("abc/1@google.com", datetime(2026, 1, 2, 3, 4))), "Today cannot open this meeting"
+
+@contextlib.contextmanager
+def server(p, ix=None):
+    """The real server of `serve`, on a free port, without its loops."""
+    made = {}; old_s, old_i, old_t = S.ThreadingHTTPServer, S.Index, S.threading.Thread
+    class Srv(old_s):
+        def __init__(self, addr, h): super().__init__(("127.0.0.1", 0), h); made["s"] = self; ready.set()
+    ready = threading.Event(); S.ThreadingHTTPServer = Srv; ix = ix or index(p); S.Index = lambda pr: ix; ix.refresh = lambda *a, **k: None; S.connections_loop_off = True; p.p.setdefault("brief_auto", False)
+    old_c = S.connections; S.connections = lambda pr, refresh=False: old_c(pr) if not refresh else None
+    th = old_t(target=S.serve, args=(p, 0, 60), daemon=True); th.start(); ready.wait(5); S.Index = old_i
+    def get(path, body=None, headers=None, status=False):
+        r = urllib.request.Request(f"http://127.0.0.1:{made['s'].server_port}{path}", data=json.dumps(body).encode() if body is not None else None, headers=headers or {})
+        try: x = urllib.request.urlopen(r, timeout=10); return x.status if status else json.load(x)
+        except urllib.error.HTTPError as e:
+            if status: return e.code
+            raise
+    try: yield get
+    finally: made["s"].shutdown(); S.ThreadingHTTPServer, S.connections = old_s, old_c
+
+LLM = S.llm; KEEP = {k: getattr(S, k) for k in ("llm", "llm_struct", "calendar_events", "find_event", "read_var", "jira_auth")}; bad = 0; want = sys.argv[1] if len(sys.argv) > 1 else ""
+for n, f in T.items():
+    if want not in n: continue
+    for k, v in KEEP.items(): setattr(S, k, v)
+    for c in ("_today_cache", "_now_cache", "_board_cache"): getattr(S, c).update(t=0, v=None)
+    if hasattr(S, "_ev_cache"): S._ev_cache.update(t=0, v=None)
+    try: f(); print("ok  ", n)
+    except Exception as e: bad += 1; print("FAIL", n, "·", f"{type(e).__name__}: {e}"[:170])
+print(f"{bad} failed"); sys.exit(bad > 0)

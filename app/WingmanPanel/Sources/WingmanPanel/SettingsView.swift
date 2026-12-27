@@ -23,11 +23,14 @@ import AppKit
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)/settings")!) { d, _, _ in
       guard let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
       DispatchQueue.main.async {
+        self.loaded = false; defer { DispatchQueue.main.async { self.loaded = true } }
         self.hours = j["upcoming_hours"] as? Int ?? 24; let ev = (j["brief_evening_batch"] as? String) ?? ""; self.evening = ev.isEmpty ? "Off" : ev; self.lead = j["brief_lead_min"] as? Int ?? 10; self.batch = (j["brief_morning_batch"] as? String) ?? "Off"; self.minPeople = j["brief_min_people"] as? Int ?? 2
         self.glossary = ((j["glossary"] as? [String: String]) ?? [:]).sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
       }
     }.resume()
   }
+  var loaded = false      // the values came from the service; before that, nothing may be saved
+  var choices: [String] { [evening, "\(hours)", "\(lead)", batch, "\(minPeople)", listenMode, "\(showPill)", speech] }
   func fetchNano() {
     guard speech == "nano", !SpeechModel.nanoReady, speechNote.isEmpty || speechNote.hasPrefix("Download failed") else { return }
     speechNote = "Downloading Nano (570 MB)… Parakeet listens until it is ready"
@@ -65,7 +68,7 @@ struct SettingsView: View {
   @State var tab = "connections"
   func row<C: View>(_ t: String, _ sub: String = "", @ViewBuilder _ c: () -> C) -> some View {
     HStack { VStack(alignment: .leading, spacing: 2) { Text(t).font(.system(size: 13)).foregroundColor(C2); if !sub.isEmpty { Text(sub).font(.system(size: 11)).foregroundColor(C4) } }; Spacer(); c() }
-      .padding(.vertical, 9).overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1) }
+      .padding(.vertical, 8).overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1) }
   }
   func header(_ t: String) -> some View { Text(t.uppercased()).font(.system(size: 10, weight: .semibold)).kerning(1.4).foregroundColor(C4).padding(.top, 14).padding(.bottom, 4) }
   var body: some View {
@@ -96,7 +99,8 @@ struct SettingsView: View {
       row("Brief only for meetings with at least") {
         Seg(options: [("1", "1"), ("2", "2"), ("3", "3 people")], value: Binding(get: { String(s.minPeople) }, set: { s.minPeople = Int($0) ?? 2 })) }
       row("Show the pill when a brief is ready") { Toggle("", isOn: $s.showPill).toggleStyle(.switch).labelsHidden().controlSize(.small).tint(LIVE) }
-      } }.frame(maxHeight: 520)
+      } }.frame(maxHeight: 556)
+      .onChange(of: s.choices) { _ in if s.loaded { s.save() } }
       }
       if tab == "glossary" {
       header("Glossary · your shorthand")
@@ -118,8 +122,6 @@ struct SettingsView: View {
           .background(BG_ACTIVE).clipShape(RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain).focusable(false).keyboardShortcut("s", modifiers: .command)
       }.padding(.top, 10)
       }
-      if tab == "general" { HStack { Spacer(); Button(action: { s.save() }) { Text("Save").font(.system(size: 12.5, weight: .medium)).foregroundColor(C1).padding(.horizontal, 14).padding(.vertical, 5)
-          .background(BG_ACTIVE).clipShape(RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain).focusable(false) }.padding(.top, 10) }
     }
     .padding(18).frame(width: 640, alignment: .leading)
     .background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET))

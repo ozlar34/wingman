@@ -9,16 +9,16 @@ struct Brief: Decodable {
   let context: [BriefCtx]?
   let event_id: String?; let title: String?; let start: String?; let attendees: Int?
   let purpose: String?; let your_stake: String?; let open_threads: [String]?; let people: [BriefPerson]?
-  let raise: [BriefRaise]?; let likely_questions: [BriefQ]?; let docs: [String]?; let error: String?
-  var startDate: Date? { start.flatMap { ISO8601DateFormatter().date(from: $0) } }
+  let raise: [BriefRaise]?; let likely_questions: [BriefQ]?; let docs: [String]?; let error: String?; let gaps: [String]?; let read: [String: Int]?
+  var startDate: Date? { start.flatMap(parseISO) }
 }
 
 struct BriefView: View {
   let b: Brief; var onSay: (BriefQ) -> Void; var onCopy: (String) -> Void
   @State var appear = false
-  func card<C: View>(_ bg: Double, delay: Double, @ViewBuilder _ c: () -> C) -> some View {
+  func card<C: View>(_ bg: Color, delay: Double, @ViewBuilder _ c: () -> C) -> some View {
     VStack(alignment: .leading, spacing: 0) { c() }.padding(.horizontal, 14).padding(.vertical, 12)
-      .frame(maxWidth: .infinity, alignment: .topLeading).background(Color(white: bg)).clipShape(RoundedRectangle(cornerRadius: 12))
+      .frame(maxWidth: .infinity, alignment: .topLeading).background(bg).clipShape(RoundedRectangle(cornerRadius: 12))
       .opacity(appear ? 1 : 0).offset(y: appear ? 0 : 8)
       .animation(.spring(response: 0.34, dampingFraction: 0.86).delay(delay), value: appear)
   }
@@ -31,6 +31,8 @@ struct BriefView: View {
     let m = Int(d.timeIntervalSinceNow / 60); let f = DateFormatter(); f.dateFormat = "HH:mm"
     return f.string(from: d) + (m > 0 ? " · in \(m) min" : m > -90 ? " · started" : "")
   }
+  func n(_ k: String, _ one: String, _ many: String) -> String? { let c = b.read?[k] ?? 0; return c == 0 ? nil : "\(c) \(c == 1 ? one : many)" }
+  var madeFrom: String { (["the invite"] + [n("docs", "linked document", "linked documents"), n("slack", "Slack post", "Slack posts"), n("meetings", "past meeting", "past meetings")].compactMap { $0 }).joined(separator: " · ") }
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(alignment: .top) {
@@ -45,7 +47,7 @@ struct BriefView: View {
         }
       }.padding(.horizontal, 6).padding(.bottom, 12)
       if let cx = b.context?.filter({ $0.confirmed }), !cx.isEmpty {
-        card(0.15, delay: 0.0) {
+        card(BG_ACTIVE, delay: 0.0) {
           label("Your context", "on top of every source")
           ForEach(cx, id: \.self) { x in
             HStack(alignment: .top, spacing: 8) {
@@ -55,10 +57,10 @@ struct BriefView: View {
           }
         }.padding(.bottom, 10)
       }
-      card(0.125, delay: 0.04) { label("Your stake"); Text(b.your_stake ?? "").font(.system(size: 14.5)).foregroundColor(C1).lineSpacing(2) }
+      card(BG_RAISED, delay: 0.04) { label("Your stake"); Text(b.your_stake ?? "").font(.system(size: 14.5)).foregroundColor(C1).lineSpacing(2) }
       section("Your moves")
       HStack(alignment: .top, spacing: 10) {
-        card(0.105, delay: 0.12) {
+        card(BG_PANE, delay: 0.12) {
           label("Raise", "copy")
           ForEach(Array((b.raise ?? []).prefix(3).enumerated()), id: \.offset) { i, r in
             HStack(alignment: .top) {
@@ -69,7 +71,7 @@ struct BriefView: View {
             }.padding(.vertical, 6).overlay(alignment: .top) { if i > 0 { Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1) } }
           }
         }
-        card(0.105, delay: 0.16) {
+        card(BG_PANE, delay: 0.16) {
           label("Likely questions", "answers ready")
           ForEach(Array((b.likely_questions ?? []).prefix(3).enumerated()), id: \.offset) { i, q in
             HStack(alignment: .top) {
@@ -83,20 +85,23 @@ struct BriefView: View {
       }
       section("Context")
       HStack(alignment: .top, spacing: 10) {
-        card(0.07, delay: 0.22) {
+        card(BG_WELL, delay: 0.22) {
           label("Open threads")
           ForEach(Array((b.open_threads ?? []).prefix(3).enumerated()), id: \.offset) { i, t in
             Text(t).font(.system(size: 12.5)).foregroundColor(C3).lineLimit(2).padding(.vertical, 5)
               .overlay(alignment: .top) { if i > 0 { Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1) } }
           }
         }
-        card(0.07, delay: 0.26) {
+        card(BG_WELL, delay: 0.26) {
           label("People · what they care about")
           FlowChips(items: (b.people ?? []).prefix(6).map { ($0.name.components(separatedBy: " ").first ?? $0.name, $0.cares_about) })
         }
       }
       HStack {
-        Text("From: invite · \(b.docs?.count ?? 0) doc\((b.docs?.count ?? 0) == 1 ? "" : "s") (tables + comments) · Slack · last meetings with these people").font(.system(size: 11.5)).foregroundColor(C4).lineLimit(1)
+        VStack(alignment: .leading, spacing: 3) {
+          if b.read != nil { Text("Made from: " + madeFrom).foregroundColor(C4).lineLimit(1) }
+          if let g = b.gaps, !g.isEmpty { Text("Not read: " + g.joined(separator: " · ")).foregroundColor(WARN).lineLimit(2) }      // never hide what is missing
+        }.font(.system(size: 11.5))
         Spacer(); Hint(k: "↩", l: "start listening")
       }.padding(.horizontal, 6).padding(.top, 12)
     }

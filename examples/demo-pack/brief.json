@@ -54,5 +54,11 @@
  "context": [],
  "docs": [
   "demo"
- ]
+ ],
+ "read": {
+  "docs": 1,
+  "slack": 2,
+  "meetings": 2
+ },
+ "gaps": []
 }

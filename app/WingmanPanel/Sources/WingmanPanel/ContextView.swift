@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 struct UpMeeting: Decodable, Hashable, Identifiable { let id: String?; let title: String; let start: String; let day: String?; let attendees: Int?; var port: String?
-  var key: String { (id ?? "") + (port ?? "") }; var startDate: Date? { ISO8601DateFormatter().date(from: start) } }
+  var key: String { (id ?? "") + (port ?? "") }; var startDate: Date? { parseISO(start) } }
 struct UpList: Decodable { let meetings: [UpMeeting] }
 struct CtxItem: Decodable, Hashable { let file: String; let note: String; let understood: String; let key_points: [String]?; let use_for: String?; let confirmed: Bool }
 struct CtxResp: Decodable { let items: [CtxItem]?; let error: String? }

@@ -51,7 +51,7 @@ struct Head: Decodable { let sources: [Source] }
         lastFirstWord = firstAt ?? f?.t_first_word_s ?? 0
         status = String(format: "sources · first words %.1fs · total %.1fs", firstAt ?? f?.t_first_word_s ?? 0, CACurrentMediaTime() - t0)
         onDone?()
-      } catch { if !Task.isCancelled { busy = false; status = "Ask service not reachable on 127.0.0.1:\(port)" } }
+      } catch { if !Task.isCancelled { busy = false; if answer.isEmpty { answer = "No answer: Wingman's service on this Mac does not reply. Wait a minute and ask again." } else { answer += "\n\n(The answer stopped here: the connection to Wingman's service was lost.)" }; status = "service not reachable on 127.0.0.1:\(port)" } }
     }
   }
 }
@@ -110,14 +110,15 @@ struct DemoBackdrop: View {
     p.contentView = NSHostingView(rootView: IslandView(m: m, live: live, onNext: { [weak self] in self?.askNext() }, onFeedback: { [weak self] up in self?.feedback(up) },
       onSay: { [weak self] q in self?.sayPrepared(q) }, onCopyText: { t in NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }, settings: settings, conns: conns, profileList: (ListenConfig.load().profiles ?? []).map { ($0.name, String($0.port)) }, ctx: ctx, onDropFiles: { [weak self] u in self?.dropFiles(u) }, onCloseContext: { [weak self] in self?.closeContext() },
       onMicSwitch: { [weak self] in self?.live.micHint = ""; self?.listener.useMacMicrophone() }, onMicKeep: { [weak self] in self?.live.micHint = ""; self?.micHintDone = true },
-      onMicNever: { [weak self] in self?.live.micHint = ""; prefs.set(true, forKey: "noMicHint") }))
+      onMicNever: { [weak self] in self?.live.micHint = ""; prefs.set(true, forKey: "noMicHint") }, act: { [weak self] a in self?.act(a) }))
     panel = p
     m.onDone = { [weak self] in self?.afterAnswer(); if let s = self { s.event("answer", ["first_word_s": s.m.lastFirstWord, "kind": s.m.asked ? "asked" : (s.m.live ? "live" : "typed")]) } }
     NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in guard let self else { return e }; return self.key(e) }   // nil = used here, not passed on
     if !Listener.blocked { registerHotKey() }   // a test copy must not take ⌥Space from the real app
     setupStatusItem()
-    Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in MainActor.assumeIsolated { self.refreshMeeting(); self.refreshBrief() } }; refreshMeeting(); refreshBrief()
+    Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in MainActor.assumeIsolated { self.dropOldPill(); self.refreshMeeting(); self.refreshBrief() } }; refreshMeeting(); refreshBrief()
     let args = CommandLine.arguments
+    if let i = args.firstIndex(of: "--feed"), i + 2 < args.count { listener.feed = (args[i + 1], args[i + 2]) }     // dev: Start uses these two sound files, never the microphone
     if args.contains("--listen") { toggleListen() }
     if let i = args.firstIndex(of: "--selftest-ask"), i + 1 < args.count {
       m.manual = true; surface(key: true); m.question = args[i + 1]; m.ask()
@@ -132,6 +133,11 @@ struct DemoBackdrop: View {
         } catch { print("ASR failed: \(error)") }
         fflush(stdout); NSApp.terminate(nil)
       }
+    }
+    if let i = args.firstIndex(of: "--selftest-meeting"), i + 3 < args.count, let stop = Double(args[i + 3]) {   // dev: two sound files ("" = none) as a meeting, Stop after N seconds; no microphone
+      listener.feed = (args[i + 1], args[i + 2])
+      Task { await listener.start(); print("MEETING started \(listener.outPath)"); fflush(stdout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + stop) { self.listener.stop { f in print("MEETING written \(f)"); fflush(stdout); NSApp.terminate(nil) } } }
     }
     if let i = args.firstIndex(of: "--demo-phase"), i + 1 < args.count { demo(args[i + 1]) }
     if args.contains("--demo-tour") { tour() }
@@ -149,13 +155,10 @@ struct DemoBackdrop: View {
     if e.type == .flagsChanged { let c = e.modifierFlags.contains(.command); if c != live.cmdHeld { withAnimation(.easeOut(duration: 0.12)) { live.cmdHeld = c } }; return e }
     let cmd = e.modifierFlags.contains(.command)
     switch Int(e.keyCode) {
-    case kVK_Escape where live.showContext: closeContext(); return nil
-    case kVK_Escape where live.showToday: withAnimation(live.spring()) { live.showToday = false }; hideIfIdle(); return nil
-    case kVK_Escape where live.showSettings: withAnimation(live.spring()) { live.showSettings = false }; rebuildListenMode(); hideIfIdle(); return nil
-    case kVK_Escape where live.phase == .landed: set(.idle); hideIfIdle(); return nil
-    case kVK_Escape where live.phase == .pre && !live.started.isEmpty: live.started = ""; set(.idle); hideIfIdle(); return nil
-    case kVK_Escape: if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; if live.phase == .pre { set(.idle); hideIfIdle() }; return nil }; close(); return nil
-    case kVK_Return where live.showBrief: withAnimation(live.spring()) { live.showBrief = false }; if !listener.running { toggleListen() }; return nil
+    case kVK_Escape: escape(); return nil
+    case kVK_ANSI_L where cmd: act("listen"); return nil
+    case kVK_ANSI_T where cmd: act("today"); return nil
+    case kVK_Return where live.showBrief: withAnimation(live.spring()) { live.showBrief = false }; if !listener.active { toggleListen() }; return nil
     case kVK_Tab where !live.nextQ.isEmpty && sheetOpen: askNext(); return nil
     case kVK_ANSI_Comma where cmd: closeOverlays(); settings.startTab = "general"; menuSettings(); return nil
     case kVK_ANSI_1 where cmd && answerOpen: m.depth = "brief"; m.ask(); return nil
@@ -167,6 +170,38 @@ struct DemoBackdrop: View {
     default: return e
     }
   }
+  /// What the keys do, also as a click: the window often shows without being the active one, and then macOS sends it no keys.
+  func act(_ a: String) {
+    switch a {
+    case "listen": toggleListen()
+    case "today": openToday()
+    case "settings": closeOverlays(); settings.startTab = "general"; menuSettings()
+    case "connections": closeOverlays(); settings.startTab = "connections"; menuSettings()
+    case "hotkey": hotkey()
+    case "esc": escape()
+    case "recap": makeRecap(lastRecap)
+    default: break
+    }
+  }
+  func escape() {
+    if live.showContext { closeContext() }
+    else if live.showToday { withAnimation(live.spring()) { live.showToday = false }; settle() }
+    else if live.showSettings { withAnimation(live.spring()) { live.showSettings = false }; rebuildListenMode(); settle() }
+    else if live.phase == .landed { set(.idle); settle() }
+    else if live.phase == .pre && !live.started.isEmpty { live.started = ""; set(.idle); settle() }
+    else if live.phase == .pre { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; set(.idle); settle() }
+    else if live.showBrief { withAnimation(live.spring()) { live.showBrief = false }; if let id = live.brief?.event_id { dismissedBriefs.insert(id) }; settle() }
+    else { close() }
+  }
+  /// After a view is closed: back to the listening pill, or away.
+  func settle() { if listener.active { set(.listening) } else if live.phase == .idle && !m.manual { hideIfIdle() } }
+  /// A pill for a meeting that is long under way is only in the way. It cannot get Esc, because it is not the active window.
+  var startedAt = Date.distantPast
+  func dropOldPill() {
+    guard live.phase == .pre, !live.showBrief, !live.showToday, !live.showSettings, !live.showContext else { return }
+    let old = !live.started.isEmpty ? -startedAt.timeIntervalSinceNow > 5 * 60 : (live.brief?.startDate?.timeIntervalSinceNow ?? 0) < -2 * 60
+    if old { live.started = ""; set(.idle); hideIfIdle() }
+  }
   var sheetOpen: Bool { live.phase == .asked || m.manual }
   // answer keys work only here; in Settings, Today and the file note the keys belong to the text field
   var answerOpen: Bool { sheetOpen && !m.question.isEmpty && !live.showSettings && !live.showToday && !live.showContext && !live.showBrief }
@@ -177,10 +212,10 @@ struct DemoBackdrop: View {
     live.showBrief = false; live.showSettings = false
     withAnimation(live.spring()) { live.showContext = true }; surface(key: true)
   }
-  func closeContext() { withAnimation(live.spring()) { live.showContext = false }; refreshBrief(); if live.phase == .idle && !m.manual { hideIfIdle() } }
+  func closeContext() { withAnimation(live.spring()) { live.showContext = false }; refreshBrief(); settle() }
   func close() {
     m.manual = false
-    if listener.running { set(.listening) } else { set(.idle); m.question = ""; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.hideIfIdle() } }
+    if listener.active { set(.listening) } else { set(.idle); m.question = ""; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.hideIfIdle() } }
   }
   func set(_ p: Phase) { withAnimation(live.spring()) { live.phase = p } }
 
@@ -209,7 +244,7 @@ struct DemoBackdrop: View {
   let profiles: [ProfileRef] = ProcessInfo.processInfo.environment["WINGMAN_PORT"] != nil ? [] : (ListenConfig.load().profiles ?? [])
   var profileChoice: String { get { prefs.string(forKey: "profile") ?? "auto" } set { prefs.set(newValue, forKey: "profile") } }
   func activate(_ name: String) {
-    guard let p = profiles.first(where: { $0.name == name }), !listener.running else { return }
+    guard let p = profiles.first(where: { $0.name == name }), !listener.active else { return }
     if live.profile != p.name { live.profile = p.name; m.port = String(p.port); listener.profile = p; settings.port = String(p.port); live.brief = nil; refreshBrief() }
   }
   func routeProfile(completion: @escaping () -> Void = {}) {
@@ -219,7 +254,7 @@ struct DemoBackdrop: View {
     for p in profiles {
       g.enter()
       URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(p.port)/now")!) { d, _, _ in
-        if let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let s = (j["start"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) }) { DispatchQueue.main.async { hits.append((p.name, s)) } }
+        if let d, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let s = (j["start"] as? String).flatMap(parseISO) { DispatchQueue.main.async { hits.append((p.name, s)) } }
         g.leave()
       }.resume()
     }
@@ -241,14 +276,14 @@ struct DemoBackdrop: View {
       let j = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
       DispatchQueue.main.async {
         self.meetingSize = j["attendees"] as? Int ?? 0
-        guard let id = j["id"] as? String, let title = j["title"] as? String, let st = (j["start"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) }),
-              self.meetingSize >= 2, !self.listener.running, self.listenMode != "never", !self.promptedFor.contains(id) else { return }
+        guard let id = j["id"] as? String, let title = j["title"] as? String, let st = (j["start"] as? String).flatMap(parseISO),
+              self.meetingSize >= 2, !self.listener.active, self.listenMode != "never", !self.promptedFor.contains(id) else { return }
         let since = -st.timeIntervalSinceNow
         guard since > -60 && since < 10 * 60 else { return }       // from 1 min before to 10 min after the start
         self.promptedFor.insert(id)
         if self.listenMode == "always" { self.toggleListen(); return }
         if self.live.phase == .idle || self.live.phase == .pre {
-          self.live.started = title; withAnimation(self.live.spring()) { self.live.showBrief = false }; self.set(.pre); self.live.doBank(9); self.surface(key: false)
+          self.live.started = title; self.startedAt = Date(); withAnimation(self.live.spring()) { self.live.showBrief = false }; self.set(.pre); self.live.doBank(9); self.surface(key: false)
         }
       }
     }.resume()
@@ -280,7 +315,7 @@ struct DemoBackdrop: View {
   func openToday() {
     let t = TodayModel.shared; t.ports = profiles.isEmpty ? [m.port] : profiles.map { String($0.port) }
     t.openBrief = { [weak self] e, p in self?.openBrief(e, p) }; t.openRecap = { [weak self] r, p in self?.openRecap(r, p) }; t.copyDraft = { [weak self] a, p in self?.copyDraft(a, p) }
-    t.finished = []; closeOverlays(); if live.phase == .landed || live.phase == .pre { set(.idle) }
+    t.finished = []; t.making = []; closeOverlays(); if live.phase == .landed || live.phase == .pre { set(.idle) }
     withAnimation(live.spring()) { live.showToday = true }; surface(key: true); t.load()
   }
   func openBrief(_ event: String, _ port: String) {
@@ -322,11 +357,25 @@ struct DemoBackdrop: View {
     URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(m.port)/brief" + ev)!) { d, _, _ in
       guard let d, let b = try? JSONDecoder().decode(Brief.self, from: d), b.event_id != nil, b.error == nil else { return }
       DispatchQueue.main.async {
+        guard !self.listener.active else { return }      // while listening the brief is the one of this meeting (briefForNow)
         self.live.brief = b
         if (prefs.object(forKey: "showBriefPill") as? Bool ?? true) && self.live.phase == .idle && !self.m.manual && self.briefIsCurrent && !self.dismissedBriefs.contains(b.event_id ?? ""),
            let s = b.startDate?.timeIntervalSinceNow, s > 0 { self.set(.pre); self.surface(key: false) }   // the pill only, never steals focus
       }
     }.resume()
+  }
+  /// At Start: the brief of the meeting that is running now, not of the next one. None = no brief, never a wrong one.
+  func briefForNow() {
+    let port = m.port
+    func json(_ path: String, _ done: @escaping (Data?) -> Void) { URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)\(path)")!) { d, _, _ in DispatchQueue.main.async { done(d) } }.resume() }
+    json("/now") { d in
+      let id = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["id"] as? String
+      guard let id, id.range(of: #"^[A-Za-z0-9_\-]+$"#, options: .regularExpression) != nil else {
+        if let s = self.live.brief?.startDate?.timeIntervalSinceNow, abs(s) < 10 * 60 { return }; self.live.brief = nil; return }
+      if self.live.brief?.event_id == id { return }
+      self.live.brief = nil
+      json("/brief?event=" + id) { d in if let b = d.flatMap({ try? JSONDecoder().decode(Brief.self, from: $0) }), b.event_id == id, b.error == nil { self.live.brief = b } }
+    }
   }
   func words(_ t: String) -> Set<String> { Set(t.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 }) }
   // A ready answer is only safe when it is really the same question: nearly all words equal, and no gaps like "[date]" in it.
@@ -438,29 +487,36 @@ struct DemoBackdrop: View {
     live.micCanSwitch = Mic.builtIn() != nil; live.micHint = Mic.bluetoothName() ?? ""
   }
   @objc func toggleListen() {
-    if Listener.blocked { FileHandle.standardError.write("listening blocked (WINGMAN_NO_LISTEN)\n".data(using: .utf8)!); live.started = ""; set(.idle); hideIfIdle(); return }
-    if listener.running {
-      let file = (listener.outPath as NSString).lastPathComponent
-      listener.stop(); live.micHint = ""; listenItem.title = "Start listening"; m.live = false
-      live.recap = nil; live.recapping = true; set(.landed); surface(key: true)
-      var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/recap")!); req.httpMethod = "POST"; req.timeoutInterval = 120
-      req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["file": file])
-      URLSession.shared.dataTask(with: req) { d, _, _ in
-        let r = d.flatMap { try? JSONDecoder().decode(Recap.self, from: $0) }
-        DispatchQueue.main.async { withAnimation(self.live.spring()) { self.live.recap = r; self.live.recapping = false } }
-      }.resume()
+    if Listener.blocked && listener.feed == nil { FileHandle.standardError.write("listening blocked (WINGMAN_NO_LISTEN)\n".data(using: .utf8)!); closeOverlays(); live.started = ""; set(.idle); hideIfIdle(); return }
+    if listener.active {
+      let recorded = listener.running
+      live.micHint = ""; listenItem.title = "Start listening"; m.live = false; closeOverlays(); ghostTimer?.invalidate(); live.listening = false
+      guard recorded else { listener.stop(); set(.idle); hideIfIdle(); return }      // stopped while the speech model was loading
+      live.recap = nil; live.recapError = ""; live.recapping = true; set(.landed); surface(key: true)
+      listener.stop { [weak self] file in self?.makeRecap(file) }     // the recap waits for the last words
     } else {
-      listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.showBrief = false; shownPointers = []
+      closeOverlays(); listenItem.title = "Stop listening"; m.live = true; live.log = []; live.startedAt = Date(); live.started = ""; shownPointers = []; live.listening = true
       if let p = profiles.first(where: { $0.name == live.profile }) { listener.profile = p }
-      set(.listening); surface(key: false)
+      set(.listening); surface(key: false); briefForNow()
       micHintDone = false; listener.onMic = { [weak self] in self?.checkMic() }
-      Task { await listener.start() }
+      Task { await listener.start(); if !listener.active { listenItem.title = "Start listening"; live.listening = false; m.live = false } }     // did not start: the pill says why
     }
+  }
+  var lastRecap = ""
+  func makeRecap(_ file: String) {
+    lastRecap = file; live.recapping = true; live.recapError = ""
+    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(m.port)/recap")!); req.httpMethod = "POST"; req.timeoutInterval = 300
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = try? JSONSerialization.data(withJSONObject: ["file": file])
+    URLSession.shared.dataTask(with: req) { d, _, _ in
+      let r = d.flatMap { try? JSONDecoder().decode(Recap.self, from: $0) }
+      DispatchQueue.main.async { withAnimation(self.live.spring()) { self.live.recap = r?.error == nil ? r : nil; self.live.recapping = false
+        self.live.recapError = r == nil ? "Wingman's service does not reply." : r?.error ?? "" } }
+    }.resume()
   }
   // dev: press keys through the real handlers, also on a locked screen. "hotkey,esc,hotkey,ask=When is the read-out?"
   func demoKeys(_ list: String) {
     guard Listener.blocked else { print("--demo-keys needs WINGMAN_NO_LISTEN=1"); fflush(stdout); return }
-    let codes = ["esc": kVK_Escape, "return": kVK_Return, "tab": kVK_Tab, "cmd+up": kVK_UpArrow, "cmd+3": kVK_ANSI_3, "cmd+comma": kVK_ANSI_Comma]
+    let codes = ["esc": kVK_Escape, "return": kVK_Return, "tab": kVK_Tab, "cmd+up": kVK_UpArrow, "cmd+3": kVK_ANSI_3, "cmd+comma": kVK_ANSI_Comma, "cmd+l": kVK_ANSI_L, "cmd+t": kVK_ANSI_T]
     for (n, k) in list.components(separatedBy: ",").enumerated() {
       DispatchQueue.main.asyncAfter(deadline: .now() + 3 + 1.5 * Double(n)) {
         if k == "hotkey" { self.hotkey() } else if k.hasPrefix("ask=") {
@@ -478,9 +534,11 @@ struct DemoBackdrop: View {
   func demo(_ p: String) {   // dev: show a phase for screenshots
     live.startedAt = Date()
     switch p {
-    case "listening": set(.listening); surface(key: false)
-    case "michint": live.micHint = "AirPods"; live.micCanSwitch = true; set(.listening); surface(key: false)
-    case "ghost": live.ghost = "what did we decide about the onboarding form?"; set(.ghost); surface(key: false)
+    case "listening": live.listening = true; set(.listening); surface(key: false)
+    case "issue": live.listening = true; live.issue = "no microphone"; set(.listening); surface(key: false)
+    case "recap-error": live.recapError = "No answer: the Claude usage limit is reached. Try again after the reset."; set(.landed); surface(key: false)
+    case "michint": live.listening = true; live.micHint = "AirPods"; live.micCanSwitch = true; set(.listening); surface(key: false)
+    case "ghost": live.listening = true; live.ghost = "what did we decide about the onboarding form?"; set(.ghost); surface(key: false)
     case "asked": m.question = "When is the holdout read-out planned?"; m.depth = "say"; m.asked = true; m.live = true; set(.asked); surface(key: false); m.ask()
     case "brief": refreshBrief(); DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.set(.pre); withAnimation(self.live.spring()) { self.live.showBrief = true }; self.surface(key: false) }
     case "settings": menuSettings()
@@ -560,6 +618,7 @@ struct DemoBackdrop: View {
     NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { self.rebuildScreenMenu() } }
     listenItem.action = #selector(toggleListen); listenItem.target = self
     listener.onStatus = { [weak self] s in DispatchQueue.main.async { self?.listenStatus.title = "Listen: " + s } }
+    listener.onIssue = { [weak self] s in withAnimation { self?.live.issue = s } }
     listener.onLine = { [weak self] sp, tx in DispatchQueue.main.async { self?.onMeetingLine(sp, tx) } }
     listener.onLevel = { [weak self] v in DispatchQueue.main.async { self?.live.level = v } }
     listener.onSpeechStart = { [weak self] sp in DispatchQueue.main.async { self?.onSpeechStart(sp) } }
@@ -614,6 +673,7 @@ struct DemoBackdrop: View {
         DispatchQueue.main.async {
           self.attention[p.name] = (l?.connections ?? []).filter { $0.connected && $0.status == "down" }.map { $0.label }
           let all = self.attention.flatMap { k, v in v.map { "\($0) (\(k))" } }
+          self.live.attention = l == nil ? "Wingman's service does not reply" : all.isEmpty ? "" : "Needs attention: " + all.joined(separator: ", ")
           self.attentionItem.title = all.isEmpty ? "Connections: all ok" : "⚠︎ Needs attention: " + all.joined(separator: ", ")
           self.statusItem.button?.appearsDisabled = false
           self.statusItem.button?.toolTip = all.isEmpty ? "Wingman (\(self.hotkeyLabel))" : "Wingman · needs attention: " + all.joined(separator: ", ")

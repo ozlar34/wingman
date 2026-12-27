@@ -59,6 +59,15 @@ class Profile:
         self.since = self.p.get("since", (date.today() - timedelta(days=60)).isoformat())
 
 # ---------- sources ----------
+def gap(cfg, key, text, again=False):
+    """A source tells what it could not read. key: "cap" (a limit) or one item. again=True: a short problem, so the same time window is read again next time."""
+    cfg.setdefault("_gaps", {})[key] = (text, again)
+
+def web_json(what, resp):
+    """The JSON of a web answer; anything but success is an error with the reason, never an empty result."""
+    if resp.status_code != 200: raise RuntimeError(f"{what} HTTP {resp.status_code}: {resp.text[:120]}")
+    return resp.json()
+
 def src_granola(prof, cfg, since):
     mdir = os.path.join(prof.store, "meetings"); out = []
     for f in sorted(os.listdir(mdir)) if os.path.isdir(mdir) else []:
@@ -88,11 +97,12 @@ def slack_client(cfg):
 def src_slack(prof, cfg, since):
     tok, c, api = slack_client(cfg)
     def call(m, **kw):
-        for i in range(4):
-            j = c.post(api + m, data={"token": tok, **kw}).json()
-            if j.get("error") == "ratelimited": time.sleep(2 + 2 * i); continue
+        for i in range(6):
+            r = c.post(api + m, data={"token": tok, **kw}); j = r.json()
+            if j.get("error") == "ratelimited": time.sleep(min(60, int(r.headers.get("Retry-After") or 2 + 2 * i))); continue
+            if not j.get("ok"): raise RuntimeError(f"Slack {m}: {j.get('error', 'failed')}")
             return j
-        return {}
+        raise RuntimeError(f"Slack {m}: too many requests")
     me = call("auth.test")["user_id"]; users = {}; cur = ""
     while True:
         j = call("users.list", limit=1000, cursor=cur)
@@ -108,21 +118,25 @@ def src_slack(prof, cfg, since):
                         group=f'{ch_id}:{m.get("thread_ts", m["ts"])}', people=" ".join({(users.get(t.get("user")) or "").lower() for t in thread}), n_people=0,
                         url=f'https://{cfg.get("workspace", "app.slack.com")}/archives/{ch_id}/p{m["ts"].replace(".", "")}'))
     for ch in cfg.get("channels", []):
-        name = (call("conversations.info", channel=ch).get("channel") or {}).get("name", ch); cur = ""
-        while True:
-            j = call("conversations.history", channel=ch, oldest=oldest, limit=200, cursor=cur)
-            for m in j.get("messages", []):
-                if m.get("subtype") in ("channel_join", "channel_leave"): continue
-                th = [m] + (call("conversations.replies", channel=ch, ts=m["ts"], limit=200).get("messages", [])[1:] if m.get("reply_count") else [])
-                add(ch, name, m, th)
-            cur = (j.get("response_metadata") or {}).get("next_cursor")
-            if not cur or not j.get("ok"): break
+        name = ch; cur = ""
+        try:
+            name = (call("conversations.info", channel=ch).get("channel") or {}).get("name", ch)
+            while True:
+                j = call("conversations.history", channel=ch, oldest=oldest, limit=200, cursor=cur)
+                for m in j.get("messages", []):
+                    if m.get("subtype") in ("channel_join", "channel_leave"): continue
+                    th = [m] + (call("conversations.replies", channel=ch, ts=m["ts"], limit=200).get("messages", [])[1:] if m.get("reply_count") else [])
+                    add(ch, name, m, th)
+                cur = (j.get("response_metadata") or {}).get("next_cursor")
+                if not cur: break
+        except RuntimeError as e: gap(cfg, f"channel:{ch}", f"#{name}: {e}", True)
     for q in (f"from:<@{me}> after:{since}", f"<@{me}> after:{since}"):
         for page in range(1, 11):
             j = call("search.messages", query=q, count=100, page=page, sort="timestamp"); ms = j.get("messages", {})
             for x in ms.get("matches", []):
                 ch = x.get("channel", {}); add(ch.get("id"), ch.get("name") or "DM", x, [x])
             if page >= (ms.get("paging") or {}).get("pages", 0): break
+            if page == 10: gap(cfg, "cap", "only the newest 1,000 of your messages and mentions are read")
     return out
 
 def adf(n):
@@ -142,7 +156,7 @@ def src_jira(prof, cfg, since):
         body = {"jql": f'(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser()) AND updated >= "{since}" ORDER BY updated DESC',
                 "fields": ["summary", "status", "description", "updated", "assignee", "comment"], "maxResults": 100}
         if tok: body["nextPageToken"] = tok
-        j = httpx.post(f'https://{cfg["site"]}/rest/api/3/search/jql', headers=h, json=body, timeout=60).json()
+        j = httpx.post(f'https://{cfg["site"]}/rest/api/3/search/jql', headers=h, json=body, timeout=60); j = web_json("Jira", j)
         for it in j.get("issues", []):
             f = it["fields"]; com = (f.get("comment") or {}).get("comments", [])[-4:]
             txt = f'{it["key"]} {f["summary"]} [status: {f["status"]["name"]}; assignee: {(f.get("assignee") or {}).get("displayName")}]\n{adf(f.get("description"))[:1200]}\n' + \
@@ -172,7 +186,7 @@ def src_gitlab(prof, cfg, since):
             txt = f'MR {ref}: {m["title"]} [{m["state"]}{", merged " + m["merged_at"][:10] if m.get("merged_at") else ""}]\n{(m.get("description") or "")[:1500]}'
             out.append(dict(id=f"gitlab:{ref}", source="gitlab", date=d, title=f"MR {ref}", head=f"MR {ref} ({d})", text=txt, group=ref, people="", n_people=0, url=m["web_url"]))
         if len(arr) < 100: return out
-    return out
+    gap(cfg, "cap", "only the newest 2,900 merge requests are read"); return out
 
 
 def src_wingman_live(prof, cfg, since):
@@ -215,21 +229,24 @@ def src_gdrive(prof, cfg, since):
         p = {"q": q, "pageSize": 100, "orderBy": "modifiedTime desc", "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,owners(displayName),lastModifyingUser(displayName))",
              "includeItemsFromAllDrives": "true", "supportsAllDrives": "true", "corpora": "allDrives"}
         if page: p["pageToken"] = page
-        j = httpx.get("https://www.googleapis.com/drive/v3/files", headers=H, params=p, timeout=40).json()
+        j = web_json("Google Drive", httpx.get("https://www.googleapis.com/drive/v3/files", headers=H, params=p, timeout=40))
         for f in j.get("files", []):
             n += 1
             if n > int(cfg.get("max_files", 150)): break
-            try:
-                r = httpx.get(f"https://www.googleapis.com/drive/v3/files/{f['id']}/export", headers=H, params={"mimeType": mimes[f["mimeType"]]}, timeout=60)
-                if r.status_code != 200: continue
-                txt = r.text[:12000]
-            except Exception: continue
+            key = f"gdrive:{f['id']}"
+            try: r = httpx.get(f"https://www.googleapis.com/drive/v3/files/{f['id']}/export", headers=H, params={"mimeType": mimes[f["mimeType"]]}, timeout=60)
+            except Exception as e: gap(cfg, key, f"{f['name']}: {type(e).__name__}", True); continue
+            if r.status_code != 200:          # 403 = the owner forbids export, or the file is too big: that does not change by itself
+                gap(cfg, key, f"{f['name']}: not readable (HTTP {r.status_code})", r.status_code == 429 or r.status_code >= 500 or "rate" in r.text.lower()); continue
+            txt = r.text[:12000]
+            if len(r.text) > 12000: gap(cfg, key, f"{f['name']}: only the beginning is read (12,000 characters)")
             d = f["modifiedTime"][:10]; who = (f.get("lastModifyingUser") or {}).get("displayName", "")
             for k in range(0, max(1, len(txt)), 2000):
                 out.append(dict(id=f"gdrive:{f['id']}:{k}", source="drive", date=d, title=f["name"], head=f"Drive · {f['name']} ({d})",
                                 text=txt[k:k + 2200], group=f"gdrive:{f['id']}", people=who.lower(), n_people=0, url=f.get("webViewLink")))
         page = j.get("nextPageToken")
         if not page: break
+    if page or n > int(cfg.get("max_files", 150)): gap(cfg, "cap", f"only the newest {int(cfg.get('max_files', 150))} files are read")
     return out
 
 def src_confluence(prof, cfg, since):
@@ -239,8 +256,8 @@ def src_confluence(prof, cfg, since):
     H = {"Authorization": "Basic " + auth, "Accept": "application/json"}; out = []; start = 0
     cql = f'(creator = currentUser() OR contributor = currentUser() OR watcher = currentUser()) AND type = page AND lastmodified >= "{since}"'
     while start < int(cfg.get("max_pages", 200)):
-        j = httpx.get(f"https://{site}/wiki/rest/api/content/search", headers=H, timeout=60,
-                      params={"cql": cql, "limit": 50, "start": start, "expand": "body.storage,version,space"}).json()
+        j = web_json("Confluence", httpx.get(f"https://{site}/wiki/rest/api/content/search", headers=H, timeout=60,
+                      params={"cql": cql, "limit": 50, "start": start, "expand": "body.storage,version,space"}))
         res = j.get("results", [])
         for pg in res:
             body = BeautifulSoup((pg.get("body", {}).get("storage", {}) or {}).get("value", ""), "html.parser").get_text("\n", strip=True)[:12000]
@@ -248,9 +265,9 @@ def src_confluence(prof, cfg, since):
             for k in range(0, max(1, len(body)), 2000):
                 out.append(dict(id=f"confluence:{pg['id']}:{k}", source="confluence", date=d, title=title, head=f"Confluence · {title} ({d})",
                                 text=body[k:k + 2200], group=f"confluence:{pg['id']}", people=((pg.get("version") or {}).get("by") or {}).get("displayName", "").lower(), n_people=0, url=url))
-        if len(res) < 50: break
+        if len(res) < 50: return out
         start += 50
-    return out
+    gap(cfg, "cap", f"only the first {start} pages are read"); return out
 
 def gmail_get(url, headers, params):
     """Gmail allows a limited number of reads per minute (about 55 threads for a new project): wait and go on, never skip mail silently."""
@@ -295,6 +312,7 @@ def src_gmail(prof, cfg, since):
                             url=f"https://mail.google.com/mail/u/0/#all/{t['id']}"))
         page = j.get("nextPageToken")
         if not page: break
+    if page or n > int(cfg.get("max_threads", 300)): gap(cfg, "cap", f"only the newest {int(cfg.get('max_threads', 300))} email threads are read")
     return out
 
 def src_fixtures(prof, cfg, since):
@@ -332,7 +350,9 @@ def graph_pages(prof, path, params, limit):
     out, url, p = [], path, params
     while url and len(out) < limit:
         j = graph(prof, url, p, {"Prefer": 'outlook.body-content-type="text"'}); out += j.get("value", []); url, p = j.get("@odata.nextLink"), None
-    return out[:limit]
+    return out[:limit] if not url else Cut(out[:limit])
+
+class Cut(list): """A list that ended at a limit: there is more."""
 
 _ms_flow = {}
 def ms_start_signin(prof, client_id, tenant):
@@ -374,6 +394,7 @@ def src_outlook_mail(prof, cfg, since):
     """Outlook / Microsoft 365 mail since `since` (read-only). Focused inbox only unless all_mail is true."""
     msgs = graph_pages(prof, "/me/messages", {"$filter": f"receivedDateTime ge {since}T00:00:00Z", "$orderby": "receivedDateTime desc", "$top": 50,
                        "$select": "subject,from,receivedDateTime,body,conversationId,webLink,inferenceClassification"}, int(cfg.get("max_messages", 500)))
+    if isinstance(msgs, Cut): gap(cfg, "cap", f"only the newest {len(msgs)} emails are read")
     threads = {}
     for m in msgs:
         if not cfg.get("all_mail") and m.get("inferenceClassification") == "other": continue
@@ -394,13 +415,14 @@ def src_onedrive(prof, cfg, since):
     for it in items[: int(cfg.get("max_files", 150))]:
         d = (it.get("lastModifiedDateTime") or "")[:10]; name = it.get("name", "")
         if d < since or not name.lower().endswith((".docx", ".pptx", ".pdf", ".md", ".txt")): continue
-        ref = it.get("remoteItem") or it; drive = (ref.get("parentReference") or {}).get("driveId")
+        ref = it.get("remoteItem") or it; key = f"onedrive:{ref['id']}"; drive = (ref.get("parentReference") or {}).get("driveId")
         try:
             r = httpx.get(f'https://graph.microsoft.com/v1.0/drives/{drive}/items/{ref["id"]}/content', headers={"Authorization": "Bearer " + ms_token(prof)}, timeout=60, follow_redirects=True)
-            if r.status_code != 200 or len(r.content) > 20_000_000: continue
+            if r.status_code != 200: gap(cfg, key, f"{name}: not readable (HTTP {r.status_code})", r.status_code == 429 or r.status_code >= 500); continue
+            if len(r.content) > 20_000_000: gap(cfg, key, f"{name}: too big (over 20 MB)"); continue
             with tempfile.NamedTemporaryFile(suffix=os.path.splitext(name)[1]) as f:
                 f.write(r.content); f.flush(); txt = file_text(f.name, 12000) if not name.lower().endswith((".md", ".txt")) else r.text[:12000]
-        except Exception: continue
+        except Exception as e: gap(cfg, key, f"{name}: {type(e).__name__}", isinstance(e, httpx.TransportError)); continue
         for k in range(0, max(1, len(txt)), 2000):
             out.append(dict(id=f"onedrive:{ref['id']}:{k}", source="drive", date=d, title=name, head=f"OneDrive · {name} ({d})", text=txt[k:k + 2200],
                             group=f"onedrive:{ref['id']}", people=((it.get("lastModifiedBy") or {}).get("user") or {}).get("displayName", "").lower(), n_people=0, url=it.get("webUrl")))
@@ -411,10 +433,11 @@ def src_teams_chat(prof, cfg, since):
     from bs4 import BeautifulSoup
     out = []
     chats = graph_pages(prof, "/me/chats", {"$expand": "members", "$top": 50}, int(cfg.get("max_chats", 100)))
+    if isinstance(chats, Cut): gap(cfg, "cap", f"only {len(chats)} chats are read")
     for ch in chats:
         if (ch.get("lastUpdatedDateTime") or "")[:10] < since: continue
         try: msgs = graph(prof, f'/me/chats/{ch["id"]}/messages', {"$top": 50}).get("value", [])
-        except Exception: continue
+        except Exception as e: gap(cfg, f'teams:{ch["id"][:40]}', f"{ch.get('topic') or 'a chat'}: {str(e)[:60]}", True); continue
         msgs = [m for m in msgs if m.get("messageType") == "message" and (m.get("createdDateTime") or "")[:10] >= since][::-1]
         if not msgs: continue
         names = [m.get("displayName") or "" for m in ch.get("members", [])]
@@ -446,6 +469,7 @@ def src_github(prof, cfg, since):
                 out.append(dict(id=f"github:{ref}", source="github", date=d, title=f"{kind} {ref}", head=f"{kind} {ref} ({d})", text=txt, group=ref,
                                 people=" ".join({it["user"]["login"]} | {a["login"] for a in it.get("assignees") or []}).lower(), n_people=0, url=it["html_url"]))
             if len(j.get("items", [])) < 100: break
+            if page == 3: gap(cfg, "cap", "only the newest 300 issues and 300 pull requests are read")
     return out
 
 def imap_conn(cfg):
@@ -461,8 +485,9 @@ def src_imap(prof, cfg, since):
     m = imap_conn(cfg); out = []; threads = {}
     try:
         for folder in [f.strip() for f in str(cfg.get("folders") or "INBOX").split(",") if f.strip()]:
-            if m.select(f'"{folder}"', readonly=True)[0] != "OK": continue
+            if m.select(f'"{folder}"', readonly=True)[0] != "OK": gap(cfg, f"folder:{folder}", f"folder {folder} cannot be opened"); continue
             _, ids = m.search(None, "SINCE", datetime.fromisoformat(since).strftime("%d-%b-%Y"))
+            if len(ids[0].split()) > int(cfg.get("max_messages", 300)): gap(cfg, "cap", f"only the newest {int(cfg.get('max_messages', 300))} emails of a folder are read")
             for i in ids[0].split()[-int(cfg.get("max_messages", 300)):]:
                 _, data = m.fetch(i, "(BODY.PEEK[])")
                 msg = email.message_from_bytes(data[0][1]); subj = dec(msg.get("Subject")); frm = email.utils.parseaddr(dec(msg.get("From")))
@@ -503,23 +528,36 @@ def local_files(cfg):
 
 def src_local_folder(prof, cfg, since):
     """Notes and documents in local folders (Obsidian vault, Markdown notes, exported docs). Hidden folders and `exclude` are skipped: a name counts anywhere, a path only at that place."""
-    out = []; n = 0; cutoff = datetime.fromisoformat(since).timestamp()
+    out = []; n = 0; cutoff = datetime.fromisoformat(since).timestamp(); known = cfg.get("_known") or {}; oldest = datetime.fromisoformat(cfg.get("_from") or since).timestamp()
     for p in local_files(cfg):
         try: mt = os.path.getmtime(p)
         except FileNotFoundError: continue
-        if mt < cutoff: continue
+        d = datetime.fromtimestamp(mt).date().isoformat()
+        # A copied or synced note keeps its old date. So "not changed since the last time" counts only for a note that is in the index with this date.
+        if mt < oldest or (mt < cutoff and known.get(f"local:{p}") == d): continue
         n += 1
-        if n > int(cfg.get("max_files", 2000)): return out
-        fn = os.path.basename(p)
-        try: txt = file_text(p, 12000) if fn.lower().endswith((".docx", ".pptx", ".pdf")) else open(p, errors="ignore").read()[:12000]
-        except Exception: continue
-        d = datetime.fromtimestamp(mt).date().isoformat(); title = os.path.splitext(fn)[0]
+        if n > int(cfg.get("max_files", 2000)): gap(cfg, "cap", f"only {int(cfg.get('max_files', 2000))} files are read"); return out
+        fn = os.path.basename(p); key = f"local:{p}"
+        try: txt = file_text(p, 12001) if fn.lower().endswith((".docx", ".pptx", ".pdf")) else open(p, errors="ignore").read()[:12001]
+        except FileNotFoundError: continue
+        except Exception as e: gap(cfg, key, f"{fn}: not readable ({type(e).__name__})"); continue
+        if fn.lower().endswith((".docx", ".pptx", ".pdf")) and not txt.strip(): gap(cfg, key, f"{fn}: no text found (a scan?)")
+        if len(txt) > 12000: gap(cfg, key, f"{fn}: only the beginning is read (12,000 characters)")
+        txt = txt[:12000]; title = os.path.splitext(fn)[0]
         for k in range(0, max(1, len(txt)), 2000):
             out.append(dict(id=f"local:{hashlib.sha1(p.encode()).hexdigest()[:16]}:{k}", source="notes", date=d, title=title, head=f"Note · {title} ({d})",
-                            text=txt[k:k + 2200], group=f"local:{p}", people="", n_people=0, url="file://" + urllib.parse.quote(p)))
+                            text=txt[k:k + 2200], group=key, people="", n_people=0, url="file://" + urllib.parse.quote(p)))
     return out
 
 SOURCES = {"fixtures": src_fixtures, "gdrive": src_gdrive, "confluence": src_confluence, "gmail": src_gmail, "wingman_live": src_wingman_live, "granola_archive": src_granola, "slack": src_slack, "jira": src_jira, "gitlab": src_gitlab, "outlook_mail": src_outlook_mail, "onedrive": src_onedrive, "teams_chat": src_teams_chat, "github": src_github, "imap": src_imap, "local_folder": src_local_folder}
+
+# the start of the item ids of each source, to delete all of a source. Not here: your own meetings (granola_archive, wingman_live)
+ID_PREFIX = {k: k + ":" for k in ("gdrive", "confluence", "gmail", "slack", "jira", "gitlab", "onedrive", "github", "imap")} | {"outlook_mail": "outlook:", "teams_chat": "teams:", "local_folder": "local:"}
+
+def gap_texts(ix, name, most=3):
+    """What the source could not read, as short text; "" = nothing is missing."""
+    g = sorted(ix.db.execute("select key, text from gaps where source = ?", (name,)), key=lambda x: x[0] != "cap")
+    return "; ".join(t for _, t in g[:most]) + (f"; and {len(g) - most} more" if len(g) > most else "")
 
 # ---------- index ----------
 TOK = re.compile(r"[a-z0-9]+(?:-[0-9]+)?")
@@ -530,8 +568,9 @@ class Index:
         self.prof = prof; self.db = sqlite3.connect(os.path.join(prof.store, "index.sqlite"), check_same_thread=False)
         self.db.execute("create table if not exists runs(source text primary key, last text)")
         self.db.execute("create table if not exists meta(k text primary key, v text)")
+        self.db.execute("create table if not exists gaps(source text, key text, text text, primary key(source, key))")     # what a source could not read; stays until it is read
         self.db.execute("create table if not exists items(id text primary key, hash text, source text, date text, title text, head text, text text, grp text, people text, n_people int, url text, emb blob)")
-        self.lock = threading.Lock(); self.status = {"last_refresh": None, "sources": {}, "errors": {}}
+        self.lock = threading.Lock(); self.reading = threading.Lock(); self.gen = 0; self.status = {"last_refresh": None, "sources": {}, "errors": {}}
         self.reembed_if_model_changed(); self.load()
 
     def reembed_if_model_changed(self):
@@ -559,9 +598,30 @@ class Index:
             r.raise_for_status(); out += [d["embedding"] for d in r.json()["data"]]
         a = np.array(out, dtype=np.float32); return a / np.linalg.norm(a, axis=1, keepdims=True)
 
-    def refresh(self):
-        for name, cfg in self.prof.p.get("sources", {}).items():
-            if not cfg.get("enabled", True): continue
+    def forget_source(self, name):
+        """A source that is turned off leaves the index, the answers in memory and the gaps."""
+        pre = ID_PREFIX.get(name)
+        if not pre: return 0
+        with self.db:
+            n = self.db.execute("delete from items where id like ?", (pre + "%",)).rowcount
+            for t in ("runs", "gaps"): self.db.execute(f"delete from {t} where source = ?", (name,))
+        for k in ("errors", "sources"): self.status[k].pop(name, None)
+        if n: self.load()
+        return n
+
+    def refresh(self, only=None):
+        with self.reading: self._refresh(only)      # never two readings at the same time
+
+    def _refresh(self, only=None):
+        srcs = dict(self.prof.p.get("sources", {}))
+        on = lambda n: (self.prof.p.get("sources") or {}).get(n) is not None and self.prof.p["sources"][n].get("enabled", True)
+        for name in ID_PREFIX:
+            if not on(name): self.forget_source(name)
+        days = self.prof.p.get("retention_days"); keep_from = (date.today() - timedelta(days=int(days))).isoformat() if days else ""
+        for name, cfg in srcs.items():
+            if not cfg.get("enabled", True) or (only and name != only): continue
+            cfg = {**cfg, "_gaps": {}, "_from": max(self.prof.since, keep_from)}
+            if name == "local_folder": cfg["_known"] = dict(self.db.execute("select grp, date from items where source='notes'"))
             last = dict(self.db.execute("select source, last from runs")).get(name)
             since = self.prof.since if not last else max(self.prof.since, (date.fromisoformat(last[:10]) - timedelta(days=2)).isoformat())
             started = datetime.now(timezone.utc).isoformat()
@@ -570,6 +630,7 @@ class Index:
                 present = {f"local:{p}" for p in local_files(cfg)} if name == "local_folder" else None
             except Exception as e:
                 self.status["errors"][name] = f"{type(e).__name__}: {e}"[:300]; continue
+            if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off while it was read
             self.status["errors"].pop(name, None)
             have = dict(self.db.execute("select id, hash from items where id like ?", ("live:%",))) if name == "wingman_live" else \
                    dict(self.db.execute("select id, hash from items where source in (?,?)", ({"granola_archive": "meeting", "gdrive": "drive", "onedrive": "drive", "outlook_mail": "email", "imap": "email", "teams_chat": "chat", "local_folder": "notes"}.get(name, name), name)))
@@ -579,6 +640,7 @@ class Index:
                 if have.get(it["id"]) != h: new.append((it, h))
             if new:
                 E = self.embed([f'{it["head"]}\n{it["text"]}' for it, _ in new])
+                if name in ID_PREFIX and not on(name): self.forget_source(name); continue      # turned off meanwhile
                 with self.db:
                     self.db.executemany("insert or replace into items values (?,?,?,?,?,?,?,?,?,?,?,?)",
                         [(it["id"], h, it["source"], it["date"], it["title"], it["head"], it["text"], it["group"], it["people"], it["n_people"], it["url"], E[k].tobytes()) for k, (it, h) in enumerate(new)])
@@ -586,21 +648,34 @@ class Index:
                 ids = {x["id"] for x in items}; again = {x["group"] for x in items}
                 gone = [(i,) for i, g in self.db.execute("select id, grp from items where source='notes'") if g not in present or (g in again and i not in ids)]
                 with self.db: self.db.executemany("delete from items where id = ?", gone)
-                if gone: self.load(); _cache.clear()          # at once: the other sources can still take minutes
-            with self.db: self.db.execute("insert or replace into runs values (?,?)", (name, started))
+            if new or (present is not None and gone): self.load()          # at once: the other sources can still take minutes
+            gaps = cfg["_gaps"]; again = [t for t, a in gaps.values() if a]
+            with self.db:
+                read = {x["group"] for x in items} | ({"cap"} if since == self.prof.since else set())      # read now, so an old gap about it is over
+                old = [k for k, in self.db.execute("select key from gaps where source = ?", (name,)) if k in read or not k.startswith(("cap", ID_PREFIX.get(name) or "-")) or (present is not None and k != "cap" and k not in present)]
+                self.db.executemany("delete from gaps where source = ? and key = ?", [(name, k) for k in old])
+                self.db.executemany("insert or replace into gaps values (?,?,?)", [(name, k, t) for k, (t, a) in gaps.items()])
+                if not again: self.db.execute("insert or replace into runs values (?,?)", (name, started))       # else: read the same time window again
             self.status["sources"][name] = {**({"forgotten_now": len(gone)} if present is not None else {}), "fetched": len(items), "since": since, "embedded_now": len(new)}
-        days = self.prof.p.get("retention_days")
         if days:
-            cutoff = (date.today() - timedelta(days=int(days))).isoformat()
+            cutoff = keep_from
             with self.db: n = self.db.execute("delete from items where date < ?", (cutoff,)).rowcount
             self.status["retention"] = {"days": days, "cutoff": cutoff, "deleted_now": n}
         self.status["last_refresh"] = datetime.now(timezone.utc).isoformat(); self.load()
 
     def forget(self, group):
+        """Delete one meeting: its items, its stored files, and the briefs that were made from it."""
         with self.db: n = self.db.execute("delete from items where grp = ?", (group,)).rowcount
-        p = os.path.join(self.prof.store, "meetings", group + ".json")
-        if os.path.exists(p): os.remove(p)
-        self.load(); return n
+        st = self.prof.store; files = [os.path.join(st, "meetings", group + ".json")]
+        if group.startswith("live:"): f = group[5:]; files = [os.path.join(st, "live", f), os.path.join(st, "recaps", f.replace(".jsonl", ".json"))]
+        bd = os.path.join(st, "briefs")
+        for f in os.listdir(bd) if os.path.isdir(bd) else []:
+            try: used = json.load(open(os.path.join(bd, f))).get("used") or []
+            except Exception: continue
+            if group in used: files.append(os.path.join(bd, f))
+        for p in files:
+            if os.path.exists(p): os.remove(p)
+        self.load(); _board_cache["t"] = 0; return n
 
     def load(self):
         rows = self.db.execute("select id, source, date, title, head, text, grp, people, n_people, url, emb from items").fetchall()
@@ -610,7 +685,7 @@ class Index:
         df = Counter(t for d in docs for t in set(d))
         with self.lock:
             self.items, self.E, self.tf, self.dl, self.df = items, E, [Counter(d) for d in docs], np.array([len(d) for d in docs] or [1]), df
-            self.avgdl = float(self.dl.mean()) if len(docs) else 1.0
+            self.avgdl = float(self.dl.mean()) if len(docs) else 1.0; self.gen += 1        # an answer in memory from an older index is not used again
 
     def bm25(self, q):
         s = np.zeros(len(self.items), np.float32); N = len(self.items)
@@ -632,10 +707,10 @@ ANSWER = """You are Wingman, answering {user}'s question from their work memory.
 Be direct. No hedging when the sources contain the answer.
 2-5 short bullets, most important first. Each bullet ends with [S#] and the date.
 If there is a time range, start with the window used in brackets, e.g. "(Dec 8–14)".
-For "list": include only items that match the topic and the window.
+For "list": one bullet for EVERY item that matches the topic and the window, also when there are more than 5. If the note says that more items match than are shown, say how many.
 For "when": list occurrences in date order (oldest first).
 Only say a named person said something if the source line shows that person as the speaker. Lines marked "Speaker" are unknown: write "someone said".
-If the sources do not answer it, say so in one line."""
+If the sources do not answer it, say so in one line. Say that you did not find it; never say that it does not exist."""
 
 
 _usage_lock = threading.Lock()
@@ -662,6 +737,9 @@ def usage_summary(prof, since=None, until=None):
         usd = round(sum(t["in"] / 1e6 * prices[m]["in"] + t["out"] / 1e6 * prices[m]["out"] for m, t in tot.items()), 4)
     return {"by_model": tot, "usd": usd, "prices_set": bool(prices)}
 
+def stream_ok(r):
+    if r.status_code != 200: r.read(); raise RuntimeError(f"model HTTP {r.status_code}: {r.text[:160]}")
+
 JSON_ONLY = "\nReply with ONE JSON object only. No prose, no code fences."
 def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900, kind="llm", fast=True):
     if prof.provider == "claude-cli":
@@ -687,9 +765,11 @@ def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900
         def gen_a():
             u = {}
             with prof.http.stream("POST", f"{prof.base}/messages", json=body, timeout=60) as r:
+                stream_ok(r)
                 for line in r.iter_lines():
                     if line.startswith("data: "):
                         d = json.loads(line[6:])
+                        if d.get("type") == "error": raise RuntimeError(str((d.get("error") or {}).get("message") or d)[:200])
                         if d.get("type") == "message_start": u.update(d["message"].get("usage", {}))
                         elif d.get("type") == "message_delta": u["output_tokens"] = d.get("usage", {}).get("output_tokens", u.get("output_tokens", 0))
                         elif d.get("type") == "content_block_delta" and d["delta"].get("type") == "text_delta": yield d["delta"]["text"]
@@ -707,6 +787,7 @@ def llm(prof, model, system, user, json_mode=False, stream=False, max_tokens=900
     body["stream"] = True
     def gen():
         with prof.http.stream("POST", f"{prof.base}/chat/completions", json=body, timeout=60) as r:
+            stream_ok(r)
             for line in r.iter_lines():
                 if line.startswith("data: ") and not line.endswith("[DONE]"):
                     d = json.loads(line[6:]); ch = d["choices"][0]["delta"].get("content") if d.get("choices") else None
@@ -730,6 +811,19 @@ def cli_prewarm(prof):
 # Live questions: these words limit WHERE or WHEN to search, so only they are worth the extra parse call (0.8-0.9 s, measured 2026-12-25).
 # A name, a weekday or "when" alone does not need it: the search finds them as words.
 LIVE_PARSE = re.compile(r"(?i)\b(yesterday|last|latest|recent(ly)?|this (week|month|year)|since|before|after|ago|list|slack|jira|gitlab|github|email|e-mail|q[1-4])\b")
+def parsed(txt):
+    """The parse of a question. A broken one means "no filters", never a crash or an empty search."""
+    try: pq = json.loads(txt or "{}")
+    except ValueError: return {}
+    if not isinstance(pq, dict): return {}
+    for k in ("after", "before"):
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d", str(pq.get(k) or "")): pq[k] = None
+    for k in ("people", "sources"): pq[k] = [x for x in pq[k] if isinstance(x, str)] if isinstance(pq.get(k), list) else []
+    return pq
+
+LIST_NOISE = set("""mr mrs merge merged request requests ticket tickets jira slack gitlab github meeting meetings item items list all every each show give tell open closed done current
+ issue issues pull prs action actions task tasks todo todos note notes email emails mail mails doc docs document documents file files drive confluence day days month months year today yesterday
+ from with that this there have has had are were been and any our your their you who does""".split())
 def retrieve(ix, q, live=False):
     prof = ix.prof; today = date.today(); t0 = time.time()
     q = re.sub(r"\b(?!(?:FY|CW|KW|QBR|EOQ|EOY|ARR|NRR)\b)([A-Z]{2,6}) ?(\d{2,6})\b", r"\1-\2", q)   # ticket keys only (uppercase): RI2939 / RI 2939 -> RI-2939; "June 19" untouched
@@ -744,7 +838,7 @@ def retrieve(ix, q, live=False):
         th = threading.Thread(target=lambda: pr.update(p=llm(prof, prof.parse_model, sysp, q, json_mode=True, kind="parse"))); th.start()
     else:
         th = threading.Thread(target=lambda: pr.update(p=json.dumps({"intent": "other", "search": q}))); th.start()
-    qe = ix.embed([q], query=True)[0]; t_emb = time.time() - t0; th.join(); pq = json.loads(pr.get("p") or "{}"); t_parse = time.time() - t0
+    qe = ix.embed([q], query=True)[0]; t_emb = time.time() - t0; th.join(); pq = parsed(pr.get("p")); t_parse = time.time() - t0
     with ix.lock:
         items, E = ix.items, ix.E
         dense = E @ qe
@@ -768,13 +862,13 @@ def retrieve(ix, q, live=False):
     intent = pq.get("intent")
     if pq.get("after") and not pq.get("before"): pq["before"] = today.isoformat()
     if intent == "list":
-        noise = STOP | {"mr", "mrs", "merge", "merged", "request", "requests", "ticket", "tickets", "jira", "slack", "gitlab", "meeting", "meetings", "items"}
-        topic = [t for t in TOK.findall(sq.lower() + " " + q.lower()) if t not in noise and len(t) > 2]
+        topic = [t for t in TOK.findall(sq.lower() + " " + q.lower()) if t not in STOP | LIST_NOISE and len(t) > 2]
         topic = list(dict.fromkeys(topic))
         if topic:
             need = len(topic) if len(topic) <= 2 else math.ceil(len(topic) / 2)
             tfs = ix.tf
-            mask &= np.array([sum(1 for t in topic if t in tfs[i]) >= need for i in range(len(items))])
+            hit = mask & np.array([sum(1 for t in topic if t in tfs[i]) >= need for i in range(len(items))], bool)
+            if hit.any(): mask = hit           # other words in the sources: then the closest items, and the model decides
         mask &= np.array([(not pq.get("after") or x["date"] >= pq["after"]) and (not pq.get("before") or x["date"] <= pq["before"]) for x in items])
     if intent == "latest" and ppl and (not srcs or "meeting" in srcs):
         pool = [i for i in range(len(items)) if mask[i] and items[i]["source"] == "meeting" and all(p in items[i]["people"] for p in ppl)]
@@ -784,13 +878,14 @@ def retrieve(ix, q, live=False):
             mask &= np.array([x["group"] in grp for x in items])
     s2 = np.where(mask, sc, -9); order = [i for i in np.argsort(-s2) if s2[i] > -9]; found = bool(order)
     if not found: order = list(np.argsort(-sc))
-    cap, k = (1, 14) if intent == "when" else (3, 10); best = s2[order[0]] if found else 0; per = {}; top = []
+    cap, k = (1, 14) if intent == "when" else (2, 30) if intent == "list" else (3, 10); best = s2[order[0]] if found else 0; per = {}; top = []
     for i in order:
         if intent == "when" and found and s2[i] < best - 0.15: break
         g = items[i]["group"]
         if per.get(g, 0) >= cap: continue
         per[g] = per.get(g, 0) + 1; top.append(i)
         if len(top) >= k: break
+    if intent == "list" and found: pq["_matches"] = len({items[i]["group"] for i in order}); pq["_shown"] = len(per)
     if intent in ("when", "list"): top.sort(key=lambda i: items[i]["date"])
     pq["_t"] = {"embed": round(t_emb, 2), "parse_done": round(t_parse, 2), "retrieve": round(time.time() - t0, 2)}
     return pq, [items[i] for i in top], found, time.time() - t0
@@ -834,16 +929,17 @@ def calendar_source(prof):
     return {"source": "calendar", "title": "Your calendar, next 7 days", "date": f"{now:%Y-%m-%d}", "text": f"Now it is {now:%a %Y-%m-%d %H:%M}. Events with a time, in order (all-day events are not listed):\n{txt}", "url": None}
 
 def answer(ix, q, depth="brief", live=False):
-    key = q.strip().lower()
-    if key in _cache and time.time() - _cache[key][4] < 600:
-        pq, srcs, found, t_ret, _ = _cache[key]; t_ret = 0.0
+    key = q.strip().lower(); gen = ix.gen
+    if key in _cache and time.time() - _cache[key][4] < 600 and _cache[key][5] == gen:
+        pq, srcs, found, t_ret, _, _ = _cache[key]; t_ret = 0.0
     else:
-        pq, srcs, found, t_ret = retrieve(ix, q, live); _cache[key] = (pq, srcs, found, t_ret, time.time())
+        pq, srcs, found, t_ret = retrieve(ix, q, live); _cache[key] = (pq, srcs, found, t_ret, time.time(), gen)
         if len(_cache) > 50: _cache.pop(next(iter(_cache)))
     if depth == "deep" and len(srcs) < 14:
         pass
     if ix.prof.p.get("calendar") and CAL_Q.search(q): srcs = [calendar_source(ix.prof)] + list(srcs); found = True
     note = "" if found else "NOTE: no source matched all filters; these are the closest items.\n"
+    if pq.get("_matches", 0) > pq.get("_shown", 0): note = f"NOTE: {pq['_matches']} items match; only {pq['_shown']} are shown here.\n"
     ctx = "\n\n".join(f'[S{n + 1}] {x["source"].upper()} · {x["title"]} · {x["date"]}\n{x["text"][:1100]}' for n, x in enumerate(srcs))
     tail = live_tail(ix.prof) if live else ""
     cm = current_meeting(ix.prof) if live else None
@@ -857,13 +953,19 @@ def answer(ix, q, depth="brief", live=False):
 
 # ---------- calendar layer: Google API (oauth file) or secret iCal URLs ----------
 _ics_cache = {"t": 0, "cals": []}
+def ical_get(u):          # the address is a secret: it must not be in an error text
+    try: r = httpx.get(u, timeout=30, follow_redirects=True)
+    except httpx.HTTPError as e: raise RuntimeError(f"calendar address: {type(e).__name__}") from None
+    if r.status_code != 200: raise RuntimeError(f"calendar address: HTTP {r.status_code}")
+    return r.content
+def ical_id(uid, st): return re.sub(r"[^A-Za-z0-9_-]", "_", f'{uid}_{st.strftime("%Y%m%dT%H%M%S")}')[-150:]       # also a file name and part of an address
 def calendar_events(prof, tmin, tmax):
     """Events between tmin and tmax (aware datetimes) in a Google-like shape: id, summary, start/end dateTime, attendees, description."""
     cfg = prof.p.get("calendar") or {}
     if cfg.get("google_oauth_file"):
         tok = google_token(prof)
-        ev = httpx.get("https://www.googleapis.com/calendar/v3/calendars/primary/events", headers={"Authorization": "Bearer " + tok}, timeout=20,
-                       params={"timeMin": tmin.isoformat(), "timeMax": tmax.isoformat(), "singleEvents": "true", "orderBy": "startTime"}).json()
+        ev = web_json("Google Calendar", httpx.get("https://www.googleapis.com/calendar/v3/calendars/primary/events", headers={"Authorization": "Bearer " + tok}, timeout=20,
+                       params={"timeMin": tmin.isoformat(), "timeMax": tmax.isoformat(), "singleEvents": "true", "orderBy": "startTime", "maxResults": 2500}))
         return [e for e in ev.get("items", []) if e.get("start", {}).get("dateTime")]
     if cfg.get("microsoft"): return ms_calendar_events(prof, tmin, tmax)
     if cfg.get("demo_events"):          # demo pack: fictional events placed relative to when the store was built
@@ -879,7 +981,7 @@ def calendar_events(prof, tmin, tmax):
         if time.time() - _ics_cache["t"] > 300:
             raw = keychain_get(cfg["ical_keychain"][9:]) if cfg.get("ical_keychain") else open(os.path.expanduser(cfg["ical_file"])).read()
             urls = [l.strip() for l in raw.splitlines() if l.strip() and not l.startswith("#")]
-            _ics_cache.update(t=time.time(), cals=[icalendar.Calendar.from_ical(httpx.get(u, timeout=30, follow_redirects=True).content) for u in urls])
+            _ics_cache.update(t=time.time(), cals=[icalendar.Calendar.from_ical(ical_get(u)) for u in urls])
         out = []
         for cal in _ics_cache["cals"]:
             for e in recurring_ical_events.of(cal).between(tmin, tmax):
@@ -889,7 +991,7 @@ def calendar_events(prof, tmin, tmax):
                 att = e.get("ATTENDEE"); att = att if isinstance(att, list) else ([att] if att else [])
                 attendees = [{"email": str(a).replace("mailto:", ""), "displayName": a.params.get("CN", "") if hasattr(a, "params") else ""} for a in att]
                 desc = str(e.get("DESCRIPTION") or ""); loc = str(e.get("LOCATION") or "")
-                out.append({"id": f'{e.get("UID")}_{st.strftime("%Y%m%dT%H%M%S")}', "summary": str(e.get("SUMMARY") or ""),
+                out.append({"id": ical_id(e.get("UID"), st), "summary": str(e.get("SUMMARY") or ""),
                             "start": {"dateTime": st.isoformat()}, "end": {"dateTime": en.isoformat()},
                             "attendees": attendees, "description": desc + " " + loc,
                             "hangoutLink": "https://meet.google.com" if "meet.google.com" in desc + loc else None})
@@ -959,12 +1061,15 @@ def google_token(prof):
     f = (prof.p.get("calendar") or {}).get("google_oauth_file") or ((prof.p.get("accounts") or {}).get("google") or {}).get("oauth_file")
     if not f: raise RuntimeError("Google not signed in")
     c = json.load(open(os.path.expanduser(f)))
-    return httpx.post(c["token_uri"], data={"client_id": c["client_id"], "client_secret": c["client_secret"], "refresh_token": c["refresh_token"], "grant_type": "refresh_token"}, timeout=20).json()["access_token"]
+    j = httpx.post(c["token_uri"], data={"client_id": c["client_id"], "client_secret": c["client_secret"], "refresh_token": c["refresh_token"], "grant_type": "refresh_token"}, timeout=20).json()
+    if j.get("error") == "invalid_grant": raise RuntimeError("The Google sign-in has ended. Sign in again: run bin/wingman-google-auth")     # after 7 days while the Google project is in "Testing"
+    if "access_token" not in j: raise RuntimeError(f"Google sign-in failed: {j.get('error_description') or j.get('error') or 'no token'}"[:160])
+    return j["access_token"]
 
 def gdoc_text(tok, doc_id, max_chars=12000):
     """Google Doc as text incl. tables (Docs API, all tabs) + open comments (Drive API)."""
     H = {"Authorization": "Bearer " + tok}
-    d = httpx.get(f"https://docs.googleapis.com/v1/documents/{doc_id}", params={"includeTabsContent": "true"}, headers=H, timeout=40).json()
+    d = web_json("Google Docs", httpx.get(f"https://docs.googleapis.com/v1/documents/{doc_id}", params={"includeTabsContent": "true"}, headers=H, timeout=40))
     out = []
     def walk(content):
         for el in content:
@@ -991,7 +1096,7 @@ def find_event(prof, tok, event_id=None, within_min=15):
     now = datetime.now(timezone.utc)
     if event_id and (prof.p.get("calendar") or {}).get("google_oauth_file"):
         return httpx.get(f"https://www.googleapis.com/calendar/v3/calendars/primary/events/{event_id}", headers={"Authorization": "Bearer " + tok}, timeout=20).json()
-    if event_id:
+    if event_id:       # the calendar range is wide enough for every meeting that Today shows
         return next((e for e in calendar_events(prof, now - timedelta(days=30), now + timedelta(days=30)) if e["id"] == event_id), None)
     items = [e for e in calendar_events(prof, now, now + timedelta(minutes=within_min)) if datetime.fromisoformat(e["start"]["dateTime"]) >= now - timedelta(minutes=1)
              and len(e.get("attendees", [])) >= int(prof.p.get("brief_min_people", 2))]
@@ -1047,11 +1152,14 @@ def build_brief(ix, event_id=None, model=None):
     cand.sort(key=lambda i: -float(E[i] @ qv)); slack_hits = [items[i] for i in cand[:6]]
     blob += " " + " ".join(x["text"] for x in slack_hits)
     doc_ids = list(dict.fromkeys(re.findall(r"docs\.google\.com/(?:document|presentation|spreadsheets)/d/([A-Za-z0-9_-]{20,})", blob)))
-    parts = []
+    parts = []; gaps = []; n_docs = 0
     for did in (doc_ids[:3] if tok else []):
         try:
-            t, txt, com = gdoc_text(tok, did); parts.append(f"## DOC: {t}\n{txt}\n## OPEN COMMENTS\n" + "\n".join(com))
-        except Exception as e: parts.append(f"## DOC {did}: not readable ({type(e).__name__})")
+            t, txt, com = gdoc_text(tok, did); n_docs += 1; parts.append(f"## DOC: {t}\n{txt}\n## OPEN COMMENTS\n" + "\n".join(com))
+        except Exception as e: parts.append(f"## DOC {did}: not readable ({type(e).__name__})"); gaps.append(f"a linked document ({str(e)[:40]})")
+    if doc_ids and not tok: gaps.append(f"{len(doc_ids)} linked document{'s' * (len(doc_ids) > 1)} (Google is not connected)")
+    if len(doc_ids) > 3: gaps.append(f"{len(doc_ids) - 3} more linked documents")
+    gaps += [f"{CONNECTORS.get({'granola_archive': 'granola'}.get(k, k), {'label': k})['label']}: not up to date (the last reading failed)" for k in ("slack", "granola_archive") if k in ix.status["errors"]]
     # Slack posts that link the docs or name the meeting; recent items with these people; last meeting with them
     hits = slack_hits
     names = [n.split()[0].lower() for n in att if n]
@@ -1068,7 +1176,7 @@ def build_brief(ix, event_id=None, model=None):
             b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; time.sleep(10 * (attempt + 1))
         except Exception as e: b = {"error": f"brief failed: {type(e).__name__}: {str(e)[:150]}"}; break
     b["context"] = [{"file": c["file"], "note": c["note"], "understood": c["understood"], "confirmed": c["confirmed"]} for c in ctx_list(prof, ev["id"])]
-    b.update({"event_id": ev["id"], "title": title, "start": start, "attendees": len(att), "docs": doc_ids, "built_at": datetime.now(timezone.utc).isoformat()})
+    b.update({"event_id": ev["id"], "title": title, "start": start, "attendees": len(att), "docs": doc_ids, "gaps": gaps, "read": {"docs": n_docs, "slack": len(hits), "meetings": len(prev)}, "used": sorted({x["group"] for x in hits + prev_txt}), "built_at": datetime.now(timezone.utc).isoformat()})
     d = os.path.join(prof.store, "briefs"); os.makedirs(d, exist_ok=True); p = os.path.join(d, ev["id"] + ".json")
     if b.get("error") and os.path.exists(p):          # a failed refresh never replaces a good brief
         try:
@@ -1078,17 +1186,33 @@ def build_brief(ix, event_id=None, model=None):
     json.dump(b, open(p, "w"), indent=1)
     return b
 
+_ev_cache = {"t": 0, "v": None}
+def _near_events(prof):
+    """{event id: start} around now, cached 60 s; None = no calendar, or it cannot be read now."""
+    if time.time() - _ev_cache["t"] < 60: return _ev_cache["v"]
+    v = None
+    if prof.p.get("calendar"):
+        now = datetime.now(timezone.utc)
+        try: v = {e["id"]: e["start"]["dateTime"] for e in calendar_events(prof, now - timedelta(hours=3), now + timedelta(minutes=25)) if e.get("status") != "cancelled"}
+        except Exception: v = None
+    _ev_cache.update(t=time.time(), v=v); return v
+
 def latest_brief(prof):
+    """The brief to show now: the next meeting (in 20 min or less), else the one that started last. The calendar decides about the time: a meeting can be moved or cancelled after the brief was made."""
     d = os.path.join(prof.store, "briefs")
     if not os.path.isdir(d): return None
-    now = datetime.now(timezone.utc); best = None
+    now = datetime.now(timezone.utc); nxt = run = None; cal = _near_events(prof)
     for f in os.listdir(d):
-        try: b = json.load(open(os.path.join(d, f)))
+        try:
+            b = json.load(open(os.path.join(d, f)))
+            if cal is not None:
+                if b.get("event_id") not in cal: continue
+                b["start"] = cal[b["event_id"]]
+            st = datetime.fromisoformat(b["start"].replace("Z", "+00:00"))
         except Exception: continue
-        try: st = datetime.fromisoformat(b["start"])
-        except Exception: continue
-        if now - timedelta(hours=2) <= st <= now + timedelta(minutes=20) and (best is None or st < datetime.fromisoformat(best["start"])): best = b
-    return best
+        if now <= st <= now + timedelta(minutes=20) and (nxt is None or st < nxt[0]): nxt = (st, b)
+        elif now - timedelta(hours=2) <= st < now and (run is None or st > run[0]): run = (st, b)
+    return (nxt or run or (None, None))[1]
 
 RECAP_SCHEMA = {"type": "object", "properties": {
   "summary": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
@@ -1276,7 +1400,7 @@ def ctx_add(ix, event_id, path, note, title=""):
     prof = ix.prof; d = ctx_dir(prof, event_id)
     dst = os.path.join(d, os.path.basename(path)); shutil.copy2(path, dst)
     text = file_text(dst)
-    r = llm_struct(prof, prof.deep_model, CTX.format(user=prof.user), f"MEETING: {title}\\nNOTE FROM {prof.user.upper()}: {note}\\nFILE: {os.path.basename(path)}\\n\\n{text}", CTX_SCHEMA, "context", max_tokens=6000)
+    r = llm_struct(prof, prof.deep_model, CTX.format(user=prof.user), f"MEETING: {title}\nNOTE FROM {prof.user.upper()}: {note}\nFILE: {os.path.basename(path)}\n\n{text}", CTX_SCHEMA, "context", max_tokens=6000)
     items = ctx_list(prof, event_id)
     items.append({"file": os.path.basename(path), "note": note, "chars": len(text), "understood": r.get("understood", ""), "key_points": r.get("key_points", []),
                   "use_for": r.get("use_for", ""), "confirmed": False, "added_at": datetime.now(timezone.utc).isoformat()})
@@ -1290,8 +1414,8 @@ def ctx_block(prof, event_id, max_chars=12000):
         if not it.get("confirmed"): continue
         try: txt = file_text(os.path.join(ctx_dir(prof, event_id), it["file"]), 6000)
         except Exception: txt = ""
-        parts.append(f"### {it['file']}\\nNote from {prof.user}: {it['note']}\\nConfirmed understanding: {it['understood']}\\nKey points: " + "; ".join(it["key_points"]) + f"\\nUse for: {it['use_for']}\\n{txt}")
-    return ("PRIORITY CONTEXT (attached and confirmed by the user — trust this over all other sources):\\n" + "\\n\\n".join(parts))[:max_chars] if parts else ""
+        parts.append(f"### {it['file']}\nNote from {prof.user}: {it['note']}\nConfirmed understanding: {it['understood']}\nKey points: " + "; ".join(it["key_points"]) + f"\nUse for: {it['use_for']}\n{txt}")
+    return ("PRIORITY CONTEXT (attached and confirmed by the user — trust this over all other sources):\n" + "\n\n".join(parts))[:max_chars] if parts else ""
 
 # ---------- connections: catalog, health checks, connect/disconnect (secrets in the macOS Keychain) ----------
 CONNECTORS = {
@@ -1342,7 +1466,7 @@ def _cfg_for(prof, cid):
         f = (prof.p.get("calendar") or {}).get("google_oauth_file") or ((prof.p.get("accounts") or {}).get("google") or {}).get("oauth_file")
         return {"oauth_file": f} if f else None
     if cid == "microsoft": return ms_cfg(prof) or None
-    if cid == "anthropic": return prof.p.get("models") if (prof.p.get("models") or {}).get("provider") == "anthropic" else None
+    if cid == "anthropic": return prof.p.get("models") or None
     if cid == "granola": return prof.p.get("granola") or ({"key_file": prof.p["granola_key_file"]} if prof.p.get("granola_key_file") else None)
     c = (prof.p.get("sources") or {}).get(cid)
     return None if (c is not None and c.get("enabled") is False) else c
@@ -1351,7 +1475,8 @@ def check_connection(prof, cid):
     cfg = _cfg_for(prof, cid); t0 = time.time()
     if cfg is None: return {"id": cid, "status": "off"}
     try:
-        if cid in ("calendar_google", "google"): google_token(prof)
+        if cid == "google": google_token(prof)
+        elif cid == "calendar_google": now = datetime.now(timezone.utc); calendar_events(prof, now, now + timedelta(days=1))
         elif cid == "microsoft":
             fl = _ms_flow.get(prof.p.get("name", "default")) or {}
             if not ms_cfg(prof).get("refresh_token"): raise RuntimeError(fl.get("error") or fl.get("message") or "not signed in")
@@ -1359,7 +1484,9 @@ def check_connection(prof, cid):
         elif cid == "calendar_microsoft": now = datetime.now(timezone.utc); ms_calendar_events(prof, now, now + timedelta(days=1))
         elif cid in ("outlook_mail", "onedrive", "teams_chat"):
             graph(prof, {"outlook_mail": "/me/messages", "onedrive": "/me/drive", "teams_chat": "/me/chats"}[cid], {"$top": 1} if cid != "onedrive" else None)
-        elif cid == "github": github_get(cfg, "/user")
+        elif cid == "github":         # the same search as the reading: a token can be good for /user and not for this
+            u = github_get(cfg, "/user")["login"]
+            for what in ("issue", "pull-request"): github_get(cfg, "/search/issues", {"q": f"involves:{cfg.get('username') or u} is:{what}", "per_page": 1})
         elif cid == "imap": imap_conn(cfg).logout()
         elif cid == "local_folder":
             miss = [p for p in str(cfg.get("paths", "")).split(",") if p.strip() and not os.path.isdir(os.path.expanduser(p.strip()))]
@@ -1388,7 +1515,10 @@ def check_connection(prof, cid):
                 r = httpx.get("https://public-api.granola.ai/v1/notes", params={"page_size": 1}, headers={"Authorization": "Bearer " + key}, timeout=20)
                 if r.status_code != 200: raise RuntimeError(f"HTTP {r.status_code}")
         elif cid == "anthropic":
-            r = prof.http.get(f"{prof.base}/models", params={"limit": 1}, timeout=20)
+            if prof.provider == "claude-cli":         # the login of Claude Code on this Mac, no key
+                if subprocess.run([os.environ.get("WINGMAN_CLAUDE_BIN", "claude"), "auth", "status"], capture_output=True, timeout=20).returncode: raise RuntimeError("Claude Code is not logged in: open a terminal, start `claude` and log in")
+                r = httpx.Response(200)
+            else: r = prof.http.get(f"{prof.base}/models", params={"limit": 1}, timeout=20)
             if r.status_code != 200: raise RuntimeError(f"HTTP {r.status_code}")
         st = {"id": cid, "status": "ok", "last_ok": datetime.now(timezone.utc).isoformat(), "ms": int((time.time() - t0) * 1000)}
     except BaseException as e:
@@ -1402,6 +1532,10 @@ def connections(prof, refresh=False):
         on = _cfg_for(prof, cid) is not None
         st = (check_connection(prof, cid) if refresh or cid not in _health else _health[cid]) if on else {"id": cid, "status": "off"}
         meta = CONNECTORS.get(cid, {"label": cid, "fields": [], "help": ""}); need = NEEDS.get(cid)
+        if on and st["status"] == "ok":        # signed in is not enough: did the reading work, and was everything read?
+            ix = _ix_ref.get("ix"); src = {"granola": "granola_archive"}.get(cid, cid); err = ix and ix.status["errors"].get(src); part = ix and gap_texts(ix, src)
+            if err: st = {**st, "status": "down", "error": f"reading failed: {err}"[:200]}
+            elif part: st = {**st, "status": "partial", "gap": part[:300]}
         fl = _ms_flow.get(prof.p.get("name", "default"), {}) if cid == "microsoft" else {}
         out.append({**st, "label": meta["label"], "fields": meta["fields"], "help": meta["help"], "category": CATEGORY[cid],
                     "connected": on, "requires": need, "available": need is None or _cfg_for(prof, need) is not None,
@@ -1441,12 +1575,18 @@ def connect(prof, cid, values):
     else:
         if cid == "slack" and cfg.get("channels"): cfg["channels"] = [c.strip() for c in cfg["channels"].split(",") if c.strip()]
         prof.p.setdefault("sources", {})[cid] = {**(prof.p.get("sources", {}).get(cid) or {}), **cfg, "enabled": True}
-    save_profile(prof); return check_connection(prof, cid)
+    save_profile(prof); read_now(cid); return check_connection(prof, cid)
+
+def read_now(cid):
+    """Read one source now, in the background: after connecting it, or after a test that follows an error."""
+    ix = _ix_ref.get("ix")
+    if ix and cid in ID_PREFIX: threading.Thread(target=ix.refresh, args=(cid,), daemon=True).start()
 
 def disconnect(prof, cid):
     if cid in ("calendar_ical", "calendar_google", "calendar_microsoft"): prof.p.pop("calendar", None)
     elif cid in ("google", "microsoft"):
         (prof.p.get("accounts") or {}).pop(cid, None)
+        if (prof.p.get("calendar") or {}).get({"google": "google_oauth_file"}.get(cid, cid)): prof.p.pop("calendar")        # its calendar uses the same sign-in
         if cid == "microsoft": subprocess.run(["security", "delete-generic-password", "-s", f"wingman.{prof.p.get('name', 'default')}.microsoft.refresh_token", "-a", "wingman"], capture_output=True); _ms_tok.update(v=None)
     elif cid == "granola": prof.p.pop("granola", None)
     elif cid in ("gmail", "outlook_mail", "imap") and (prof.p.get("sources") or {}).get(cid) is not None: prof.p["sources"][cid]["enabled"] = False
@@ -1454,7 +1594,10 @@ def disconnect(prof, cid):
     name = prof.p.get("name", "default")
     for f, _l, secret in CONNECTORS.get(cid, {}).get("fields", []):
         if secret: subprocess.run(["security", "delete-generic-password", "-s", f"wingman.{name}.{cid}.{f}", "-a", "wingman"], capture_output=True)
-    save_profile(prof); _health.pop(cid, None); return {"id": cid, "status": "off"}
+    save_profile(prof); _health.pop(cid, None); ix = _ix_ref.get("ix")
+    for k in [cid] + [k for k, v in NEEDS.items() if v == cid]:
+        if ix: ix.forget_source(k)          # turned off = gone from the answers now
+    return {"id": cid, "status": "off"}
 
 def save_profile(prof):
     pf = os.path.expanduser(PROFILE_PATH); tmp = pf + ".tmp"
@@ -1483,8 +1626,8 @@ def pointer(ix, text, event_id=None):
     if not items or len(text.split()) < 6: return {"item": None}
     E = ix.embed([i["title"] + ". " + i["detail"][:300] for i in items]); qv = ix.embed([text], query=True)[0]
     sims = E @ qv; top = [int(i) for i in np.argsort(-sims)[:4]]
-    cands = "\\n".join(f"[{k}] ({items[i]['kind']}) {items[i]['title']}" for k, i in enumerate(top))
-    raw = llm(prof, prof.parse_model, PTR.format(user=prof.user), f"LATEST LINE: {text}\\n\\nITEMS:\\n{cands}", json_mode=True, kind="pointer")
+    cands = "\n".join(f"[{k}] ({items[i]['kind']}) {items[i]['title']}" for k, i in enumerate(top))
+    raw = llm(prof, prof.parse_model, PTR.format(user=prof.user), f"LATEST LINE: {text}\n\nITEMS:\n{cands}", json_mode=True, kind="pointer")
     try: j = json.loads(raw)
     except Exception: return {"item": None}
     k = j.get("item"); c = float(j.get("confidence", 0) or 0)
@@ -1544,20 +1687,27 @@ def serve(prof, port, refresh_minutes):
                     for e in calendar_events(prof, t0, t0 + timedelta(days=1)):
                         if len(e.get("attendees", [])) >= int(prof.p.get("brief_min_people", 2)): build_brief(ix, e["id"], prof.p.get("models", {}).get("brief_batch"))
                 # refresh shortly before each meeting
-                ev = find_event(prof, tok, None, within_min=lead + 1)
-                if ev and ev.get("id") not in done:
-                    done.add(ev["id"]); build_brief(ix, ev["id"])
+                ev = find_event(prof, tok, None, within_min=lead + 1); key = ev and (ev.get("id"), ev["start"]["dateTime"])       # moved = refresh again
+                if ev and key not in done:
+                    done.add(key); build_brief(ix, ev["id"])
             except Exception as e: ix.status["errors"]["brief"] = str(e)[:200]
             time.sleep(60)
     if prof.p.get("calendar") and prof.p.get("brief_auto", True): threading.Thread(target=brief_loop, daemon=True).start()
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
+        def parse_request(self):
+            """Only programs on this Mac. A web page in the browser can also send to 127.0.0.1: refuse everything that comes from a page."""
+            if not super().parse_request(): return False
+            h = self.headers; host = re.sub(r":\d+$", "", h.get("Host") or "")
+            if host not in ("127.0.0.1", "localhost") or h.get("Origin") or h.get("Sec-Fetch-Site", "none") not in ("none", "same-origin"): self.send_error(403); return False
+            return True
         def do_GET(self):
             if self.path.startswith("/brief"):
                 qs = dict(x.split("=", 1) for x in (self.path.split("?", 1)[1].split("&") if "?" in self.path else []) if "=" in x)
                 if qs.get("build") == "1": b = build_brief(ix, qs.get("event"))
                 elif qs.get("event") and re.fullmatch(r"[A-Za-z0-9_\-]+", qs["event"]) and os.path.exists(os.path.join(prof.store, "briefs", qs["event"] + ".json")):
                     b = json.load(open(os.path.join(prof.store, "briefs", qs["event"] + ".json")))
+                elif qs.get("event"): b = {}            # never the brief of another meeting
                 else: b = latest_brief(prof)
                 out = json.dumps(b or {}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
@@ -1576,7 +1726,8 @@ def serve(prof, port, refresh_minutes):
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
             if self.path == "/settings":
                 keys = ("brief_lead_min", "brief_morning_batch", "brief_evening_batch", "glossary", "brief_min_people", "upcoming_hours")
-                out = json.dumps({k: prof.p.get(k) for k in keys}).encode()
+                used = {"brief_lead_min": 10, "brief_morning_batch": "08:00", "brief_min_people": 2, "upcoming_hours": 24}        # what the service does when nothing is saved
+                out = json.dumps({k: prof.p.get(k, used.get(k)) for k in keys}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
             if self.path.startswith("/usage"):
                 qs = dict(x.split("=", 1) for x in (self.path.split("?", 1)[1].split("&") if "?" in self.path else []) if "=" in x)
@@ -1601,7 +1752,7 @@ def serve(prof, port, refresh_minutes):
         def do_POST(self):
             if self.path == "/forget":
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0) or b"{}")
-                g = body.get("meeting_id", ""); n = ix.forget(g) if re.fullmatch(r"[A-Za-z0-9_\-]+", g or "") else 0
+                g = body.get("meeting_id", ""); n = ix.forget(g) if re.fullmatch(r"[A-Za-z0-9_\-]+|live:[0-9_\-]+\.jsonl", g or "") else 0
                 out = json.dumps({"meeting_id": g, "deleted_items": n}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
             if self.path == "/settings":
@@ -1619,6 +1770,7 @@ def serve(prof, port, refresh_minutes):
                     if cid not in CONNECTORS and cid != "calendar_google": raise ValueError("unknown connection")
                     st = connect(prof, cid, body.get("values") or {}) if self.path.endswith("connect") and not self.path.endswith("disconnect") else \
                          disconnect(prof, cid) if self.path.endswith("disconnect") else check_connection(prof, cid)
+                    if self.path.endswith("test") and cid in ix.status["errors"]: read_now(cid)
                     out = json.dumps(st).encode()
                 except Exception as e: out = json.dumps({"id": cid, "status": "down", "error": f"{type(e).__name__}: {e}"[:160]}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(out); return
@@ -1676,7 +1828,9 @@ def serve(prof, port, refresh_minutes):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0) or b"{}")
             q = body.get("q", "").strip(); depth = body.get("depth", "brief"); live = bool(body.get("live"))
             if not q: self.send_error(400); return
-            t0 = time.time(); stream, sources, pq, t_ret = answer(ix, q, depth, live)
+            t0 = time.time()
+            try: stream, sources, pq, t_ret = answer(ix, q, depth, live)
+            except Exception as e: stream, sources, pq, t_ret = iter([f"No answer: the search failed. ({type(e).__name__}: {str(e)[:120]})"]), [], {}, 0.0       # else the app says "service not reachable"
             self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Cache-Control", "no-cache"); self.end_headers()
             self.wfile.write(("\x1d" + json.dumps({"sources": sources, "t_retrieve_s": round(t_ret, 2)}) + "\x1d").encode()); self.wfile.flush()   # sources first
             first = None; chunks = iter(stream); err = None
@@ -1688,6 +1842,7 @@ def serve(prof, port, refresh_minutes):
                 if first is None: first = time.time() - t0
                 self.wfile.write(ch.encode()); self.wfile.flush()
                 if err: break
+            if first is None: err = "No answer: the model gave an empty reply. Ask again."; self.wfile.write(err.encode())
             footer = {"sources": sources, "parse": pq, "t_retrieve_s": round(t_ret, 2), "t_first_word_s": round(first or 0, 2), "t_total_s": round(time.time() - t0, 2), **({"error": err} if err else {})}
             self.wfile.write(("\n\n" + "\x1e" + json.dumps(footer)).encode())
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

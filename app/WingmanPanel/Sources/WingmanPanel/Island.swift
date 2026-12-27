@@ -38,6 +38,8 @@ enum Phase: Equatable { case idle, pre, listening, ghost, asked, folded, landed 
   @Published var bank: Double = 0
   @Published var ghost = ""; @Published var ghostKind = "question"; var ghostDetail = ""
   @Published var folded = ""
+  @Published var listening = false; @Published var issue = ""      // issue: why Wingman does not hear everything
+  @Published var attention = ""; @Published var recapError = ""
   @Published var micHint = ""; var micCanSwitch = false   // name of the Bluetooth microphone, empty = no hint
   @Published var startedAt: Date?
   @Published var cmdHeld = false
@@ -64,7 +66,7 @@ struct OtherAction: Decodable, Hashable { let who: String; let action: String }
 struct Recap: Decodable { let summary: [String]?; let decisions: [String]?; let my_actions: [RecapAction]?; let others_actions: [OtherAction]?; let questions_to_me: [String]?; let error: String? }
 
 // ---------- small pieces ----------
-let C1 = Color(red: 0.93, green: 0.95, blue: 0.97), C2 = Color(red: 0.78, green: 0.82, blue: 0.88), C3 = Color(red: 0.54, green: 0.58, blue: 0.65), C4 = Color(red: 0.43, green: 0.47, blue: 0.53)
+let C1 = Color(red: 0.93, green: 0.95, blue: 0.97), C2 = Color(red: 0.78, green: 0.82, blue: 0.88), C3 = Color(red: 0.61, green: 0.65, blue: 0.72), C4 = Color(red: 0.51, green: 0.55, blue: 0.62)     // smallest contrast on the panel colours: 4.5
 let BG_PILL = Color(red: 0.035, green: 0.047, blue: 0.071)     // #090C12
 let BG_WELL = Color(red: 0.043, green: 0.059, blue: 0.090)     // #0B0F17
 let BG_SHEET = Color(red: 0.059, green: 0.075, blue: 0.110)    // #0F131C (Verluna Dark Gallery Slate)
@@ -72,10 +74,23 @@ let BG_PANE = Color(red: 0.082, green: 0.106, blue: 0.157)     // #151B28
 let BG_RAISED = Color(red: 0.110, green: 0.137, blue: 0.200)   // #1C2333
 let BG_ACTIVE = Color(red: 0.141, green: 0.173, blue: 0.239)   // #242C3D
 let LIVE = Color(red: 0.15, green: 0.65, blue: 0.27)
+let WARN = Color(red: 0.95, green: 0.66, blue: 0.30)
 struct Kbd: View { let k: String; var body: some View {
   Text(k).font(.system(size: 10.5, design: .monospaced)).foregroundColor(C2).padding(.horizontal, 5).padding(.vertical, 1)
     .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.10))) } }
-struct Hint: View { let k: String; let l: String; var body: some View { HStack(spacing: 5) { Kbd(k: k); Text(l).font(.system(size: 11.5)).foregroundColor(C3) } } }
+struct Hint: View { let k: String; let l: String; var act: (() -> Void)? = nil      // a key, and the same as a click
+  var body: some View {
+    let v = HStack(spacing: 5) { Kbd(k: k); Text(l).font(.system(size: 11.5)).foregroundColor(C3) }.contentShape(Rectangle())
+    if let act { Button(action: act) { v }.buttonStyle(.plain).focusable(false) } else { v } } }
+/// Start or stop listening: always the same button, in the window and in the pill.
+struct ListenBtn: View { let on: Bool; var key = true; let act: () -> Void
+  var body: some View {
+    Button(action: act) {
+      HStack(spacing: 6) {
+        if on { RoundedRectangle(cornerRadius: 2).fill(C1).frame(width: 8, height: 8) } else { Circle().fill(LIVE).frame(width: 8, height: 8) }
+        Text(on ? "Stop listening" : "Start listening").font(.system(size: 12, weight: .medium)).foregroundColor(C1); if key { Kbd(k: "⌘L") }
+      }.padding(.horizontal, 10).padding(.vertical, 5).background(BG_ACTIVE).clipShape(RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
+    }.buttonStyle(.plain).focusable(false).accessibilityLabel(on ? "Stop listening" : "Start listening") } }
 struct IconBtn: View {
   let symbol: String; let key: String; var on = false; let cmd: Bool; let action: () -> Void
   @State var hover = false
@@ -97,14 +112,16 @@ struct IslandView: View {
   var conns: ConnectionsModel = ConnectionsModel(); var profileList: [(String, String)] = []
   var ctx: ContextModel = ContextModel(); var onDropFiles: ([URL]) -> Void = { _ in }; var onCloseContext: () -> Void = {}
   var onMicSwitch: () -> Void = {}; var onMicKeep: () -> Void = {}; var onMicNever: () -> Void = {}
+  var act: (String) -> Void = { _ in }
   @FocusState var focused: Bool
   @State var vote: Int = 0
   var sheetOpen: Bool { live.phase == .asked || (live.phase == .idle && !m.question.isEmpty) || m.manual }
+  var homeOpen: Bool { live.phase == .idle && m.manual && m.answer.isEmpty && !m.busy && m.sources.isEmpty }     // nothing asked yet
   var title: String {
     switch live.phase {
     case .idle: return "Wingman"
     case .pre: return live.started.isEmpty ? "Next · " + (live.brief?.title ?? "meeting") : "Started · " + live.started
-    case .listening, .ghost: return "Listening"
+    case .listening, .ghost: return live.listening || live.issue.isEmpty ? "Listening" : "Not listening"
     case .asked: return m.asked ? "You were asked" : "Wingman"
     case .folded: return live.folded
     case .landed: return "Landed"
@@ -118,6 +135,7 @@ struct IslandView: View {
       else if live.showSettings { SettingsView(s: settings, conn: conns, profiles: profileList).transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top))) }
       else if live.showBrief, let b = live.brief { BriefView(b: b, onSay: onSay, onCopy: onCopyText).transition(live.reduceMotion ? .opacity : .asymmetric(
           insertion: .scale(scale: 0.97, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -6)), removal: .opacity)) }
+      else if homeOpen { home.transition(.opacity) }
       else if sheetOpen { sheet.transition(live.reduceMotion ? .opacity : .asymmetric(
           insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity).combined(with: .offset(y: -6)),
           removal: .scale(scale: 0.98, anchor: .top).combined(with: .opacity))) }
@@ -155,7 +173,8 @@ struct IslandView: View {
         Text("● brief ready").font(.system(size: 12.5)).foregroundColor(LIVE)
       }
       if live.phase != .idle && live.phase != .landed && live.phase != .pre {
-        Circle().fill(LIVE).frame(width: 7, height: 7)
+        Circle().fill(live.issue.isEmpty ? LIVE : WARN).frame(width: 7, height: 7)
+        if !live.issue.isEmpty { Text(live.issue).font(.system(size: 12.5, weight: .medium)).foregroundColor(WARN).lineLimit(1) }
         if let s = live.startedAt {
           TimelineView(.periodic(from: .now, by: 1)) { ctx in
             let t = Int(ctx.date.timeIntervalSince(s)); Text(String(format: "%02d:%02d", t / 60, t % 60))
@@ -163,13 +182,15 @@ struct IslandView: View {
           }
         }
       }
+      if live.phase == .idle && live.listening { Circle().fill(live.issue.isEmpty ? LIVE : WARN).frame(width: 7, height: 7) }      // the question field is open while Wingman listens
       if live.phase == .ghost {
         (Text(live.ghostKind == "question" ? "Question: " : "Topic: ").foregroundColor(C2) + Text(live.ghostKind == "question" ? "“\(live.ghost)”" : live.ghost).foregroundColor(C1).fontWeight(.medium))
           .font(.system(size: 13)).lineLimit(1).truncationMode(.tail).frame(maxWidth: 460, alignment: .leading)
           .transition(.asymmetric(insertion: .offset(x: -10).combined(with: .opacity), removal: .opacity))
       }
       if live.phase == .idle && sheetOpen {
-        TextField("", text: $m.question, prompt: Text("Ask… e.g. what did we decide about X?").foregroundColor(C3))
+        TextField("", text: $m.question)
+          .overlay(alignment: .leading) { if m.question.isEmpty { Text("Ask… e.g. what did we decide about X?").font(.system(size: 13)).foregroundColor(C3).allowsHitTesting(false) } }      // macOS makes its own placeholder too dark to read
           .textFieldStyle(.plain).foregroundColor(C1).font(.system(size: 13)).focused($focused).frame(width: 420)
           .onSubmit { m.asked = false; m.ask() }
       }
@@ -186,14 +207,41 @@ struct IslandView: View {
 
   @ViewBuilder var hints: some View {
     switch live.phase {
-    case .idle: if sheetOpen { Hint(k: "esc", l: "close") } else { Hint(k: "⌥Space", l: "open") }
-    case .pre: if !live.started.isEmpty { HStack(spacing: 10) { Hint(k: "⌥Space", l: "listen"); Hint(k: "esc", l: "not now") } } else if live.showBrief { HStack(spacing: 10) { Hint(k: "esc", l: "close"); Hint(k: "↩", l: "start listening") } } else { Hint(k: "⌥Space", l: "brief") }
-    case .listening: Hint(k: "⌥Space", l: "ask")
-    case .ghost: Hint(k: "⌥Space", l: live.ghostKind == "question" ? "take it" : "open")
-    case .asked: HStack(spacing: 10) { Hint(k: "esc", l: "close"); Hint(k: "⌘", l: "shortcuts") }
-    case .folded: Hint(k: "⌥Space", l: "expand")
+    case .idle: if sheetOpen { HStack(spacing: 10) { if !homeOpen { ListenBtn(on: live.listening) { act("listen") } }; Hint(k: "esc", l: "close") { act("esc") } } } else { Hint(k: "⌥Space", l: "open") { act("hotkey") } }
+    case .pre: if !live.started.isEmpty { HStack(spacing: 10) { Hint(k: "⌥Space", l: "listen") { act("hotkey") }; Button(action: { act("esc") }) { Text("Not now").font(.system(size: 11.5)).foregroundColor(C3).contentShape(Rectangle()) }.buttonStyle(.plain).focusable(false) } }
+               else if live.showBrief { HStack(spacing: 10) { Hint(k: "esc", l: "close") { act("esc") }; Hint(k: "↩", l: "start listening") { act("listen") } } } else { Hint(k: "⌥Space", l: "brief") { act("hotkey") } }
+    case .listening: HStack(spacing: 10) { Hint(k: "⌥Space", l: "ask") { act("hotkey") }; ListenBtn(on: live.listening, key: false) { act("listen") } }
+    case .ghost: Hint(k: "⌥Space", l: live.ghostKind == "question" ? "take it" : "open") { act("hotkey") }
+    case .asked: HStack(spacing: 10) { Hint(k: "esc", l: "close") { act("esc") }; Hint(k: "⌘", l: "shortcuts") }
+    case .folded: Hint(k: "⌥Space", l: "expand") { act("hotkey") }
     case .landed: EmptyView()
     }
+  }
+
+  // Nothing asked yet: what Wingman can do, so that nobody needs the menu bar icon.
+  func tile(_ symbol: String, _ t: String, _ sub: String, _ key: String, main: Bool = false, _ a: String) -> some View {
+    Button(action: { act(a) }) {
+      HStack(spacing: 12) {
+        Image(systemName: symbol).font(.system(size: 16, weight: .medium)).foregroundColor(main ? LIVE : C2).frame(width: 24)
+        VStack(alignment: .leading, spacing: 2) { Text(t).font(.system(size: 13.5, weight: .medium)).foregroundColor(C1); Text(sub).font(.system(size: 11.5)).foregroundColor(C3).lineLimit(1) }
+        Spacer(minLength: 6); Kbd(k: key)
+      }.padding(.horizontal, 14).frame(maxWidth: .infinity).frame(height: 58).background(main ? BG_ACTIVE : BG_PANE).clipShape(RoundedRectangle(cornerRadius: 11)).contentShape(Rectangle())
+    }.buttonStyle(.plain).focusable(false)
+  }
+  var home: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 10) {
+        tile(live.listening ? "stop.circle" : "waveform", live.listening ? "Stop listening" : "Start listening", live.listening ? "Then you get the recap" : "Live help in a meeting", "⌘L", main: true, "listen")
+        tile("calendar", "Today", "Briefs and actions", "⌘T", "today")
+        tile("gearshape", "Settings", "Accounts, microphone", "⌘,", "settings")
+      }
+      if !live.attention.isEmpty {
+        Button(action: { act("connections") }) { HStack(spacing: 8) { Image(systemName: "exclamationmark.triangle").foregroundColor(WARN); Text(live.attention).foregroundColor(C1).lineLimit(1); Spacer(); Text("Open").foregroundColor(C2) }
+          .font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 9).background(BG_PANE).clipShape(RoundedRectangle(cornerRadius: 9)).contentShape(Rectangle()) }.buttonStyle(.plain).focusable(false)
+      }
+      Text("Type a question and press ↩. Drop a file on this window to use it in a meeting.").font(.system(size: 12)).foregroundColor(C3).padding(.horizontal, 4)
+    }
+    .padding(12).frame(width: 780).background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET)).overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.08)))
   }
 
   // "Say it" answers start with one short line, the fact itself: large, so that I can start to speak at once.
@@ -221,7 +269,7 @@ struct IslandView: View {
           .transition(.offset(y: 8).combined(with: .opacity))
         }
         Spacer(minLength: 0)
-      }.frame(width: 240, height: 330, alignment: .top).clipped()
+      }.frame(width: 240, height: 330, alignment: .topLeading).clipped()
       VStack(alignment: .leading, spacing: 0) {
         Text(m.question.isEmpty ? " " : "“\(m.question)”").font(.system(size: 12)).foregroundColor(C3).lineLimit(2).padding(.bottom, 8)
         ScrollView {
@@ -272,8 +320,26 @@ struct IslandView: View {
       HStack {
         Text("Meeting ended").font(.system(size: 16, weight: .medium)).foregroundColor(C1)
         if live.recapping { ProgressView().controlSize(.small).scaleEffect(0.6); Text("writing the recap…").font(.system(size: 12)).foregroundColor(C3) }
-        Spacer(); Hint(k: "esc", l: "close")
+        Spacer(); Hint(k: "esc", l: "close") { act("esc") }
       }.padding(.bottom, 10)
+      if !live.recapError.isEmpty {
+        HStack(alignment: .top, spacing: 10) {
+          VStack(alignment: .leading, spacing: 3) { Text("There is no recap yet. The transcript is saved.").foregroundColor(C1); Text(live.recapError).foregroundColor(C3).lineLimit(3) }.font(.system(size: 13))
+          Spacer(); Button(action: { act("recap") }) { Text("Try again").font(.system(size: 12, weight: .medium)).foregroundColor(C1).padding(.horizontal, 10).padding(.vertical, 5).background(BG_ACTIVE).clipShape(RoundedRectangle(cornerRadius: 8)) }.buttonStyle(.plain).focusable(false)
+        }
+      }
+      ViewThatFits(in: .vertical) { recapBody; ScrollView { recapBody } }
+    }
+    .padding(18).frame(width: 660, alignment: .leading)
+    .background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET))
+    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.08)))
+  }
+  var recapBody: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      if let r = live.recap {
+        if let s = r.summary, !s.isEmpty { section("In short"); ForEach(s.prefix(4), id: \.self) { row(Text($0).foregroundColor(C2)) } }
+        else if (r.decisions ?? []).isEmpty && (r.my_actions ?? []).isEmpty && (r.others_actions ?? []).isEmpty { Text("Nothing was heard, so there is no recap.").font(.system(size: 13)).foregroundColor(C2) }
+      }
       if let r = live.recap {
         if let d = r.decisions, !d.isEmpty { section("Decisions"); ForEach(d.prefix(4), id: \.self) { row(Text($0).foregroundColor(C2)) } }
         if let a = r.my_actions, !a.isEmpty {
@@ -292,9 +358,6 @@ struct IslandView: View {
       }
       if !live.log.isEmpty { section("Asked to you"); ForEach(Array(live.log.suffix(4).enumerated()), id: \.offset) { _, e in row(Text("“\(e.0)”").foregroundColor(C2)) } }
     }
-    .padding(18).frame(width: 660, alignment: .leading)
-    .background(RoundedRectangle(cornerRadius: 18).fill(BG_SHEET))
-    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.08)))
   }
   func section(_ t: String) -> some View { Text(t.uppercased()).font(.system(size: 10, weight: .semibold)).kerning(1.4).foregroundColor(C4).padding(.top, 10).padding(.bottom, 4) }
   func row(_ t: Text) -> some View { t.font(.system(size: 13)).lineLimit(2).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1) } }
