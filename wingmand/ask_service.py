@@ -425,16 +425,17 @@ def github_get(cfg, path, params=None):
 def src_github(prof, cfg, since):
     """Pull requests and issues you authored, reviewed, were assigned or mentioned in, updated since `since`."""
     user = cfg.get("username") or github_get(cfg, "/user")["login"]; out = []; seen = set()
-    for page in range(1, 4):
-        j = github_get(cfg, "/search/issues", {"q": f"involves:{user} updated:>={since}", "per_page": 100, "page": page, "sort": "updated"})
-        for it in j.get("items", []):
-            repo_ = it["repository_url"].split("/repos/")[-1]; kind = "PR" if it.get("pull_request") else "Issue"; ref = f'{repo_}#{it["number"]}'
-            if ref in seen: continue
-            seen.add(ref); d = it["updated_at"][:10]; merged = (it.get("pull_request") or {}).get("merged_at")
-            txt = f'{kind} {ref}: {it["title"]} [{it["state"]}{", merged " + merged[:10] if merged else ""}; author {it["user"]["login"]}]\n{(it.get("body") or "")[:1500]}'
-            out.append(dict(id=f"github:{ref}", source="github", date=d, title=f"{kind} {ref}", head=f"{kind} {ref} ({d})", text=txt, group=ref,
-                            people=" ".join({it["user"]["login"]} | {a["login"] for a in it.get("assignees") or []}).lower(), n_people=0, url=it["html_url"]))
-        if len(j.get("items", [])) < 100: break
+    for what in ("issue", "pull-request"):          # with a fine-grained token GitHub answers 422 when the search does not name one of the two
+        for page in range(1, 4):
+            j = github_get(cfg, "/search/issues", {"q": f"involves:{user} updated:>={since} is:{what}", "per_page": 100, "page": page, "sort": "updated"})
+            for it in j.get("items", []):
+                repo_ = it["repository_url"].split("/repos/")[-1]; kind = "PR" if it.get("pull_request") else "Issue"; ref = f'{repo_}#{it["number"]}'
+                if ref in seen: continue
+                seen.add(ref); d = it["updated_at"][:10]; merged = (it.get("pull_request") or {}).get("merged_at")
+                txt = f'{kind} {ref}: {it["title"]} [{it["state"]}{", merged " + merged[:10] if merged else ""}; author {it["user"]["login"]}]\n{(it.get("body") or "")[:1500]}'
+                out.append(dict(id=f"github:{ref}", source="github", date=d, title=f"{kind} {ref}", head=f"{kind} {ref} ({d})", text=txt, group=ref,
+                                people=" ".join({it["user"]["login"]} | {a["login"] for a in it.get("assignees") or []}).lower(), n_people=0, url=it["html_url"]))
+            if len(j.get("items", [])) < 100: break
     return out
 
 def imap_conn(cfg):
